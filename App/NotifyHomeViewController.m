@@ -4,6 +4,8 @@
 #import <pthread.h>
 #import <unistd.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
+#include <mach-o/dyld.h>
 #import <WebKit/WebKit.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -15,12 +17,20 @@ extern void stop_notif_to_island(void);
 extern bool notif_to_island_is_running(void);
 extern double g_inj_latest;
 extern int g_inj_ready;
+extern int g_inj_livecontainer;
+#import "KeepRunning.h"
 extern int g_inj_need_respring;
 
 NSString *const AppLogDidChange = @"NotifyToislandAppLogDidChange";
 static NSString *const NTHideConnectionReminderKey = @"NTHideConnectionReminder";
 static NSMutableString *gLog;
 static pthread_mutex_t gLogLock = PTHREAD_MUTEX_INITIALIZER;
+
+static BOOL N2IInLiveContainer(void) {
+    extern const struct mach_header_64 _mh_execute_header;
+    const struct mach_header *first = _dyld_get_image_header(0);
+    return first && (const void *)first != (const void *)&_mh_execute_header;
+}
 
 static BOOL app_log_is_legacy_tweak_line(const char *line) {
     if (!line) return NO;
@@ -59,15 +69,60 @@ static void app_log_clean_file(NSString *path) {
     if (![clean isEqualToString:old]) [clean writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
+
+// 终端日志格式化：加时间戳；把 jinsb 的英文标签/句子换成我们自己的中文描述（更详细）。
+static NSString *N2ILogLocalize(NSString *line) {
+    static NSArray<NSArray<NSString *> *> *pairs;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        pairs = @[
+            @[@"[INJ] ", @"[注入] "], @[@"[K] ", @"[内核] "], @[@"[BRIDGE] ", @"[桥接] "],
+            @[@"[HOOK] ", @"[Hook] "], @[@"[TWEAK] ", @"[插件] "], @[@"[PUMP] ", @"[通道] "],
+            @[@"[KEEP] ", @"[保活] "], @[@"[APP] ", @"[应用] "], @[@"[ERROR] ", @"[错误] "],
+            @[@"[N2I] ", @"[灵动岛] "],
+            @[@"kernel read/write ready (slide ", @"内核读写就绪 · KASLR slide "],
+            @[@"read-write sandbox extensions:", @"沙盒读写扩展数量:"],
+            @[@"this app runs as arm64 subtype ", @"本 App 运行架构: arm64 subtype "],
+            @[@"offsets found on the device:", @"设备实测 offsets:"],
+            @[@"the lock was held for ", @"持锁耗时 "],
+            @[@"borrowing SpringBoard thread ", @"借用 SpringBoard 线程 "],
+            @[@"exception ports of that thread point to this app", @"该线程异常端口已指向本 App"],
+            @[@"first exception received", @"捕获首条异常"],
+            @[@"getpid() inside SpringBoard:", @"SpringBoard 内 getpid:"],
+            @[@"pump on the main queue works", @"主队列通道可用"],
+            @[@"second pump (background queue) works; main thread port in SpringBoard", @"后台队列通道可用 · SpringBoard 主线程端口"],
+            @[@"SpringBoard's Mach services:", @"SpringBoard 的 Mach 服务:"],
+            @[@"main thread exception port installed - bootstrap complete", @"SpringBoard 主线程异常端口已安装 · 注入完成"],
+            @[@"SpringBoard call channel ready", @"SpringBoard 调用通道就绪"],
+            @[@"kernel session closed", @"内核会话关闭"],
+            @[@"models of the session removed", @"已清理内核模型"],
+            @[@"class references", @"类引用"],
+            @[@"keep-alive: protection against being ended in the background -> granted", @"后台保活: 防系统终止保护 已获得"],
+            @[@"keep-alive: RunningBoard assertion", @"后台保活: RunningBoard assertion"],
+            @[@"keep-alive: BKSProcessAssertion -> held by SpringBoard", @"后台保活: BKSProcessAssertion 由 SpringBoard 持有"],
+            @[@"background assertion unavailable; keep app open", @"后台保活不可用，请保持 App 在前台"],
+            @[@"notification route active", @"通知路由已启动"],
+            @[@"dead-man switch armed: SpringBoard opens the gate by itself 4 s after this app stops answering", @"看门狗已布防：App 失联 4 秒后 SpringBoard 自动撤销 hook"],
+            @[@"hooked (types ", @"hook 已安装 (签名 "],
+            @[@" writes: ", @" 次写入: "],
+        ];
+    });
+    NSString *out = line;
+    for (NSArray<NSString *> *p in pairs) out = [out stringByReplacingOccurrencesOfString:p[0] withString:p[1]];
+    struct timeval tv; gettimeofday(&tv, NULL); struct tm tm; localtime_r(&tv.tv_sec, &tm);
+    return [NSString stringWithFormat:@"%02d:%02d:%02d.%03d  %@", tm.tm_hour, tm.tm_min, tm.tm_sec, (int)(tv.tv_usec / 1000), out];
+}
+
 void app_log(const char *line) {
     if (!line || app_log_is_legacy_tweak_line(line)) return;
     pthread_mutex_lock(&gLogLock);
     if (!gLog) gLog = [NSMutableString string];
-    [gLog appendFormat:@"%@\n", [NSString stringWithUTF8String:line] ?: @"(log encoding error)"];
+    NSString *formatted = N2ILogLocalize([NSString stringWithUTF8String:line] ?: @"(log encoding error)");
+    [gLog appendFormat:@"%@\n", formatted];
     if (gLog.length > 180000) [gLog deleteCharactersInRange:NSMakeRange(0, gLog.length - 140000)];
     pthread_mutex_unlock(&gLogLock);
     NSLog(@"[NotifyToisland] %s", line);
-    { static FILE *f; if (!f) { NSString *pp = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"n2i.log"]; app_log_clean_file(pp); f = fopen(pp.UTF8String, "a"); } if (f) { fprintf(f, "%s\n", line); fflush(f); } }
+    { static FILE *f; if (!f) { NSString *pp = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"n2i.log"]; app_log_clean_file(pp); f = fopen(pp.UTF8String, "a"); } if (f) { fprintf(f, "%s\n", formatted.UTF8String); fflush(f); } }
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSNotificationCenter.defaultCenter postNotificationName:AppLogDidChange object:nil];
     });
@@ -133,7 +188,7 @@ static BOOL NTDeviceSupportsDynamicIsland(NSString *machine) {
     return [supported containsObject:machine];
 }
 
-static void bootstrap_hook(void) {
+void notify_bootstrap_hook(void) {
     int result = inject_bootstrap();
     app_log(result == 2 ? "[INJ] target threads armed" : result ? "[INJ] bootstrap failed" : "[INJ] SpringBoard call channel ready");
 }
@@ -215,6 +270,7 @@ static NSString *n2i_respring_html(void) {
 @property (nonatomic) BOOL active;
 @property (nonatomic) BOOL busy;
 @property (nonatomic) BOOL connectionReminderPending;
+@property (nonatomic) BOOL lcAlertShown;
 @property (nonatomic) NSUInteger requestID;
 - (void)n2i_presentRespring;
 @end
@@ -239,14 +295,24 @@ static NSString *n2i_respring_html(void) {
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    [self presentConnectionReminderIfNeeded];
+    keep_still_here();
+    if (N2IInLiveContainer() && !self.lcAlertShown) { self.lcAlertShown = YES; [self n2i_showLiveContainerAlert]; }
+}
+
+- (void)n2i_showLiveContainerAlert {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"无法在 LiveContainer 中运行"
+        message:@"检测到本 App 正在 LiveContainer 里运行：LiveContainer 会把 App 转成 arm64 并套在别的进程里，内核注入无法工作。\n\n请用 全能签 / ESign / AltStore 等直接安装 IPA，签名时保留 arm64e。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+    UIViewController *presenter = self.tabBarController ?: self;
+    [presenter presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)sceneDidActivate:(NSNotification *)notification {
-    [self presentConnectionReminderIfNeeded];
+    (void)notification;
 }
 
-- (void)presentConnectionReminderIfNeeded {
+- (void)presentConnectionReminderIfNeeded_unused {
     if (!self.connectionReminderPending) return;
     UIViewController *presenter = self.tabBarController ?: self;
     UIWindowScene *scene = presenter.viewIfLoaded.window.windowScene;
@@ -535,12 +601,13 @@ static NSString *n2i_respring_html(void) {
 
 - (void)startTapped {
     NSUInteger rid = ++self.requestID;
+    keep_injecting(YES);
     self.connectionHintLabel.hidden = NO;
     [self setStatus:@"CONNECTING" active:NO busy:YES];
     app_log("[APP] 开启过程中请不要将 APP 切换到后台，如果遇到设备注销或重启，请多试几次");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         g_inj_latest = CFAbsoluteTimeGetCurrent() + 16.0;
-        int result = kernel_run(bootstrap_hook);
+        int result = kernel_run(notify_bootstrap_hook);
         g_inj_latest = 0;
         BOOL ready = result == 0 && g_inj_ready && rl_start() == 0;
         if (ready) {
@@ -553,6 +620,7 @@ static NSString *n2i_respring_html(void) {
                 app_log("[ERROR] SpringBoard bridge unavailable");
                 self.connectionHintLabel.hidden = YES;
                 [self setStatus:@"FAILED" active:NO busy:NO];
+                if (g_inj_livecontainer || N2IInLiveContainer()) { [self n2i_showLiveContainerAlert]; }
                 if (g_inj_need_respring) {
                     g_inj_need_respring = 0;
                     app_log("[INJ] SpringBoard services exhausted -> auto respring");
@@ -561,12 +629,12 @@ static NSString *n2i_respring_html(void) {
                 return;
             }
             start_notif_to_island();
+            keep_injected();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ keep_settled(); });
             app_log("[N2I] notification route active");
             self.connectionHintLabel.hidden = YES;
             [self setStatus:@"ACTIVE" active:YES busy:NO];
             [self refreshLog];
-            self.connectionReminderPending = ![NSUserDefaults.standardUserDefaults boolForKey:NTHideConnectionReminderKey];
-            [self presentConnectionReminderIfNeeded];
         });
     });
 }
@@ -579,6 +647,7 @@ static NSString *n2i_respring_html(void) {
 
 - (void)stopTapped {
     NSUInteger rid = ++self.requestID;
+    keep_stopping();
     self.connectionReminderPending = NO;
     self.connectionHintLabel.hidden = YES;
     if (!g_rl_ready) { [self setStatus:@"STANDBY" active:NO busy:NO]; return; }

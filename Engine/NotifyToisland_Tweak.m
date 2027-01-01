@@ -855,36 +855,6 @@ static bool install_notification_tap_hook(void) {
     return true;
 }
 
-// 后台卡片保护（参考 jinsb KeepRunning.m）：
-// 在 app switcher 结束 App 前 SpringBoard 会问 -[SBDeviceApplicationSceneHandle prefersKillingInSwitcherDisabled]，
-// 对本 App 回答 YES → 卡片被划掉但进程不会被结束（要看 STOP 只能进 App 点）。
-static BOOL (*gSwitcherKillOrig)(id, SEL) = NULL;
-static BOOL n2i_prefers_kill_disabled(id self, SEL cmd) {
-    BOOL orig = gSwitcherKillOrig ? gSwitcherKillOrig(self, cmd) : NO;
-    @try {
-        id app = responds(self, "application") ? ((msg_id_0_t)objc_msgSend)(self, S("application")) : nil;
-        id bid = app && responds(app, "bundleIdentifier") ? ((msg_id_0_t)objc_msgSend)(app, S("bundleIdentifier")) : nil;
-        const char *s = bid ? nsstr_utf8(bid) : NULL;
-        if (s && strcmp(s, "com.shtm.notifytoisland") == 0) return YES;
-    } @catch (id e) { (void)e; }
-    return orig;
-}
-static bool install_switcher_guard_hook(void) {
-    static bool done = false;
-    if (done) return true;
-    Class cls = C("SBDeviceApplicationSceneHandle");
-    SEL sel = S("prefersKillingInSwitcherDisabled");
-    Method m = cls ? rl_class_getInstanceMethod(cls, sel) : NULL;
-    if (!m) { rl_log(@"[N2I] switcher guard: method not found"); return false; }
-    IMP original = NULL;
-    MSHookMessageEx(cls, sel, (IMP)n2i_prefers_kill_disabled, &original);
-    if (!original) return false;
-    gSwitcherKillOrig = (BOOL (*)(id, SEL))original;
-    done = true;
-    rl_log(@"[N2I] switcher guard hook installed");
-    return true;
-}
-
 static void clear_island_assertions(void) {
     clear_tap_route();
     id timeoutReason  = NSSTR("notif timeout");
@@ -1193,7 +1163,6 @@ static void show_notification_in_dynamic_island(id titleNS, id bodyNS, id badgeN
     resolve_aperture_targets(app, &registrar, &ctrl);
     if (!registrar || !ctrl) return;
     (void)install_notification_tap_hook();
-    (void)install_switcher_guard_hook();
 
     // 以下两个核心 ivar 在 iOS 16.0.3 与 iOS 27.0.1 均保持原名不变：
     //   SBSystemApertureController._systemApertureViewController
@@ -1615,7 +1584,6 @@ static void start_on_main_cb(void *context) {
     dispatch_source_set_event_handler_f(gPollTimer, poll_alert_queue_cb);
     dispatch_resume(gPollTimer);
     atomic_store(&gRunning, true);
-    (void)install_switcher_guard_hook();
     show_connected_preview();
 }
 
