@@ -1,0 +1,56 @@
+name: NotifyToislandApp
+options:
+  minimumXcodeGenVersion: 2.42.0
+  createIntermediateGroups: true
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    PRODUCT_BUNDLE_IDENTIFIER: com.shtm.notifytoisland
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    INFOPLIST_FILE: Info.plist
+    GENERATE_INFOPLIST_FILE: NO
+    CLANG_ENABLE_OBJC_ARC: YES
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    ENABLE_DEBUG_DYLIB: NO
+    HEADER_SEARCH_PATHS:
+      - "$(SRCROOT)/Engine"
+      - "$(SRCROOT)/terminus/krw"
+      - "$(SRCROOT)/terminus/kaslr"
+      - "$(SRCROOT)/terminus/kpf"
+      - "$(SRCROOT)/terminus/third_party/libgrabkernel2/include"
+      - "$(SRCROOT)/terminus/third_party/partial/include"
+    OTHER_LDFLAGS:
+      - "-lc++"
+      - "-lcompression"
+      - "-Wl,-sectcreate,__HWX,__read,$(SRCROOT)/terminus/resources/read_template.hwx"
+      - "-Wl,-sectcreate,__HWX,__read_h12,$(SRCROOT)/terminus/resources/read_h12_template.hwx"
+      - "-Wl,-sectcreate,__HWX,__read_h13,$(SRCROOT)/terminus/resources/read_h13_template.hwx"
+      - "-Wl,-sectcreate,__HWX,__read_s6,$(SRCROOT)/terminus/resources/read_s6_template.hwx"
+      - "-Wl,-sectcreate,__HWX,__read_s9,$(SRCROOT)/terminus/resources/read_s9_template.hwx"
+      - "-Wl,-sectcreate,__HWX,__write_exact6,$(SRCROOT)/terminus/resources/write_exact6_template.hwx"
+      - "-Wl,-sectcreate,__HWX,__write_max,$(SRCROOT)/terminus/resources/write_max_template.hwx"
+      - "-Wl,-sectcreate,__HWX,__zero,$(SRCROOT)/terminus/resources/zero_template.hwx"
+      - "-Wl,-sectcreate,__HWX,__zero_h12,$(SRCROOT)/terminus/resources/zero_h12_template.hwx"
+      - "-Wl,-sectcreate,__HWX,__zero_h18,$(SRCROOT)/terminus/resources/zero_h18_template.hwx"
+      - "-Wl,-sectcreate,__HWX,__zero_s6,$(SRCROOT)/terminus/resources/zero_s6_template.hwx"
+      - "-Wl,-sectcreate,__HWX,__zero_s9,$(SRCROOT)/terminus/resources/zero_s9_template.hwx"
+targets:
+  NotifyToislandApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+      - path: Engine
+      - path: terminus
+      - path: Assets.xcassets
+        buildPhase: resources
+    settings:
+      base:
+        INFOPLIST_KEY_CFBundleDisplayName: NotifyToisland
+        PRODUCT_NAME: NotifyToisland
+        CURRENT_PROJECT_VERSION: 2
+        MARKETING_VERSION: 1.1
+        SWIFT_VERSION: 5.0
