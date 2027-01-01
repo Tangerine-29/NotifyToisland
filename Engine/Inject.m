@@ -29,6 +29,7 @@
 #include <dlfcn.h>
 #include <sys/mman.h>
 int g_inj_need_respring = 0;
+int g_inj_livecontainer = 0;
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -669,8 +670,10 @@ static int bootstrap_main(void) {
         // Started inside another app (LiveContainer), this app's own header may well say arm64e: the process is what the first image is.
         const struct mach_header *first = _dyld_get_image_header(0); const char *path = _dyld_get_image_name(0), *base = path ? strrchr(path, '/') : NULL;
         L(@"[INJ] the process was started from \"%s\", cpusubtype 0x%x%s", base ? base + 1 : "?", first ? first->cpusubtype : 0, (const void *)first == (const void *)&_mh_execute_header ? "" : " - not this app: it runs inside another one");
+        if ((const void *)first != (const void *)&_mh_execute_header) g_inj_livecontainer = 1;
         CHECK((const void *)first == (const void *)&_mh_execute_header, "this app runs inside another app (LiveContainer or similar), which cannot work: install the IPA directly");
     }
+    if (own == 0x180001000ull) g_inj_livecontainer = 1;
     CHECK(own != 0x180001000ull, "this app runs as plain arm64, which cannot work. LiveContainer does that: install the IPA directly. If you did, your signing tool changed the binary: use one that keeps arm64e");
     if (kw("signer key selector", J, jop)) return -1;
     usleep(20000); uint64_t theirs = inj_sign(1, 0x180001000ull, 0x1234); CHECK(theirs && theirs != own, "signer key switch (%llx / %llx)", own, theirs); signer_for = jop;

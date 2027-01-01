@@ -36,6 +36,7 @@
 		714155464D4997ACF22BBC7F /* LICENSE-terminus.txt in Resources */ = {isa = PBXBuildFile; fileRef = CF7093D3E29A6A813554E841 /* LICENSE-terminus.txt */; };
 		775CBA0259A643D666A69193 /* partial.m in Sources */ = {isa = PBXBuildFile; fileRef = 5080521F3741D0D35FAF6196 /* partial.m */; };
 		7B41F225F863FA43953438CD /* Kernel.m in Sources */ = {isa = PBXBuildFile; fileRef = 54664B8285F3577180930E9D /* Kernel.m */; };
+		27797A81A43D856BB5AAE457 /* KeepRunning.m in Sources */ = {isa = PBXBuildFile; fileRef = 3818D979FAF7B8BB1ED84477 /* KeepRunning.m */; };
 		7D2855D93A8C70B67F9EAFDC /* NotifyCompat.m in Sources */ = {isa = PBXBuildFile; fileRef = F509EA7CD9740903EDD4D854 /* NotifyCompat.m */; };
 		7E17D15BA609F08DCEDCBAEA /* read_h12_template.hwx in Resources */ = {isa = PBXBuildFile; fileRef = 4C80376DFAB4C90FA15A42EB /* read_h12_template.hwx */; };
 		83DFB672CFBB336E4C61A4AB /* read_s9_template.hwx in Resources */ = {isa = PBXBuildFile; fileRef = 9D93F4B28FC6FAD4AC1D9CED /* read_s9_template.hwx */; };
@@ -104,6 +105,9 @@
 		515EA01CCA0C90AD8A1D35CF /* main.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
 		53EC70D3645C8E94AB63556E /* read_s6_template.hwx */ = {isa = PBXFileReference; path = read_s6_template.hwx; sourceTree = "<group>"; };
 		54664B8285F3577180930E9D /* Kernel.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Kernel.m; sourceTree = "<group>"; };
+		3818D979FAF7B8BB1ED84477 /* KeepRunning.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KeepRunning.m; sourceTree = "<group>"; };
+		9754AC3BCC0DD59501053E2E /* KeepRunning.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KeepRunning.h; sourceTree = "<group>"; };
+		4258AFB380FEE52AA97F9C21 /* KeepRules.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KeepRules.h; sourceTree = "<group>"; };
 		57710043D01458F574242704 /* kaslr_slide.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = kaslr_slide.h; sourceTree = "<group>"; };
 		62A6594AB075FA2C716E0C15 /* Script.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Script.h; sourceTree = "<group>"; };
 		6C20AFD3A332305D2275CED7 /* Kernel.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Kernel.h; sourceTree = "<group>"; };
@@ -340,6 +344,9 @@
 				002D259863DB8172D6A48C31 /* Inject.m */,
 				6C20AFD3A332305D2275CED7 /* Kernel.h */,
 				54664B8285F3577180930E9D /* Kernel.m */,
+				9754AC3BCC0DD59501053E2E /* KeepRunning.h */,
+				3818D979FAF7B8BB1ED84477 /* KeepRunning.m */,
+				4258AFB380FEE52AA97F9C21 /* KeepRules.h */,
 				4D9877869B775D1783A7B969 /* NotifyToisland_Tweak.m */,
 				BBD2E407901062F77A700C06 /* Prefs.h */,
 				1B558EDA5C30AA5EBCB65DF7 /* Prefs.m */,
@@ -474,6 +481,7 @@
 				C59B7FF6DA073F58DB8D8F78 /* Hook.m in Sources */,
 				1412652268F5A3F6C86E1454 /* Inject.m in Sources */,
 				7B41F225F863FA43953438CD /* Kernel.m in Sources */,
+				27797A81A43D856BB5AAE457 /* KeepRunning.m in Sources */,
 				6C4054E309AA6032CD51162A /* NotifyAboutViewController.m in Sources */,
 				7D2855D93A8C70B67F9EAFDC /* NotifyCompat.m in Sources */,
 				222CC03AE9C26FBCEADF137F /* NotifyHomeViewController.m in Sources */,
@@ -713,13 +721,13 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				INFOPLIST_KEY_CFBundleDisplayName = NotifyToisland;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1;
+				MARKETING_VERSION = 1.2;
 				PRODUCT_NAME = NotifyToisland;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.0;
@@ -731,13 +739,13 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				INFOPLIST_KEY_CFBundleDisplayName = NotifyToisland;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1;
+				MARKETING_VERSION = 1.2;
 				PRODUCT_NAME = NotifyToisland;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.0;
