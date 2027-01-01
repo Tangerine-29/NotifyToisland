@@ -33,6 +33,8 @@
 		5658BA8D27714A08B50AAD2D /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = 8F81636BC9615B15B43ACF30 /* Localizable.strings */; };
 		5BD72A6FFD27DE284111EAA8 /* read_h13_template.hwx in Resources */ = {isa = PBXBuildFile; fileRef = 419F75076DAB50E55CD7D050 /* read_h13_template.hwx */; };
 		6C4054E309AA6032CD51162A /* NotifyAboutViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = CDB527B5DE88B2166EFFA0AE /* NotifyAboutViewController.m */; };
+		E52DC2A1B74D5299F0E246A5 /* N2IRuntimeServer.m in Sources */ = {isa = PBXBuildFile; fileRef = E4484CA35E335E3B9440F0D9 /* N2IRuntimeServer.m */; };		1CF9D11FA5A3124BC40F5DEA /* NotifyOtherViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = F6ED2574F70554135676A320 /* NotifyOtherViewController.m */; };
+
 		714155464D4997ACF22BBC7F /* LICENSE-terminus.txt in Resources */ = {isa = PBXBuildFile; fileRef = CF7093D3E29A6A813554E841 /* LICENSE-terminus.txt */; };
 		775CBA0259A643D666A69193 /* partial.m in Sources */ = {isa = PBXBuildFile; fileRef = 5080521F3741D0D35FAF6196 /* partial.m */; };
 		7B41F225F863FA43953438CD /* Kernel.m in Sources */ = {isa = PBXBuildFile; fileRef = 54664B8285F3577180930E9D /* Kernel.m */; };
@@ -147,6 +149,9 @@
 		C9B2DC2C78861C1EB2F546D8 /* krw_ext.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = krw_ext.m; sourceTree = "<group>"; };
 		CB4DD3A4B4F19D33A1DC9AF8 /* transport.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = transport.m; sourceTree = "<group>"; };
 		CDB527B5DE88B2166EFFA0AE /* NotifyAboutViewController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = NotifyAboutViewController.m; sourceTree = "<group>"; };
+		E4484CA35E335E3B9440F0D9 /* N2IRuntimeServer.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = N2IRuntimeServer.m; sourceTree = "<group>"; };
+		0A730435DAB00E4BFC9A2203 /* NotifyOtherViewController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = NotifyOtherViewController.h; sourceTree = "<group>"; };
+		F6ED2574F70554135676A320 /* NotifyOtherViewController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = NotifyOtherViewController.m; sourceTree = "<group>"; };
 		CE197028EC18B0917EF3D179 /* leak.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = leak.h; sourceTree = "<group>"; };
 		CF4201B00ACCBB022BDA5DC8 /* Sources.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Sources.h; sourceTree = "<group>"; };
 		CF7093D3E29A6A813554E841 /* LICENSE-terminus.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "LICENSE-terminus.txt"; sourceTree = "<group>"; };
@@ -240,6 +245,9 @@
 				515EA01CCA0C90AD8A1D35CF /* main.m */,
 				EFF005ACB1668E99FEC5B224 /* NotifyAboutViewController.h */,
 				CDB527B5DE88B2166EFFA0AE /* NotifyAboutViewController.m */,
+				E4484CA35E335E3B9440F0D9 /* N2IRuntimeServer.m */,
+				0A730435DAB00E4BFC9A2203 /* NotifyOtherViewController.h */,
+				F6ED2574F70554135676A320 /* NotifyOtherViewController.m */,
 				F509EA7CD9740903EDD4D854 /* NotifyCompat.m */,
 				8CD424718B41B6055A55BDDD /* NotifyHomeViewController.h */,
 				E20E8F0C7D7BF6232A7B43C7 /* NotifyHomeViewController.m */,
@@ -483,6 +491,8 @@
 				7B41F225F863FA43953438CD /* Kernel.m in Sources */,
 				27797A81A43D856BB5AAE457 /* KeepRunning.m in Sources */,
 				6C4054E309AA6032CD51162A /* NotifyAboutViewController.m in Sources */,
+				1CF9D11FA5A3124BC40F5DEA /* NotifyOtherViewController.m in Sources */,
+				E52DC2A1B74D5299F0E246A5 /* N2IRuntimeServer.m in Sources */,
 				7D2855D93A8C70B67F9EAFDC /* NotifyCompat.m in Sources */,
 				222CC03AE9C26FBCEADF137F /* NotifyHomeViewController.m in Sources */,
 				47C58ABFA9F85BDA608C6B6D /* NotifySceneDelegate.m in Sources */,
@@ -721,13 +731,13 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				INFOPLIST_KEY_CFBundleDisplayName = NotifyToisland;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.2;
+				MARKETING_VERSION = 1.3;
 				PRODUCT_NAME = NotifyToisland;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.0;
@@ -739,13 +749,13 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				INFOPLIST_KEY_CFBundleDisplayName = NotifyToisland;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.2;
+				MARKETING_VERSION = 1.3;
 				PRODUCT_NAME = NotifyToisland;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.0;

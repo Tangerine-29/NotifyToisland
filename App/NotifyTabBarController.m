@@ -3,6 +3,7 @@
 #import "NotifyHomeViewController.h"
 #import "NotifySettingsViewController.h"
 #import "NotifyAboutViewController.h"
+#import "NotifyOtherViewController.h"
 
 @implementation NotifyTabBarController
 - (void)viewDidLoad {
@@ -16,7 +17,9 @@
     settings.tabBarItem = [[UITabBarItem alloc] initWithTitle:NTLocalized(@"tab.settings") image:[UIImage systemImageNamed:@"slider.horizontal.3"] tag:1];
     NotifyAboutViewController *about = [NotifyAboutViewController new];
     about.tabBarItem = [[UITabBarItem alloc] initWithTitle:NTLocalized(@"tab.about") image:[UIImage systemImageNamed:@"person.crop.circle"] tag:2];
-    self.viewControllers = @[terminal, settings, about];
+    NotifyOtherViewController *other = [NotifyOtherViewController new];
+    other.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"其它" image:[UIImage systemImageNamed:@"ellipsis.circle"] tag:3];
+    self.viewControllers = @[terminal, settings, about, other];
 
     UITabBarAppearance *appearance = [UITabBarAppearance new];
     [appearance configureWithOpaqueBackground];

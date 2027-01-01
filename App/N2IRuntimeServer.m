@@ -1,0 +1,284 @@
+// N2IRuntimeServer.m — 通过 jinsb bridge 在 SpringBoard 里读取 Objective-C runtime 元数据，并用本地 HTTP 服务提供浏览页面。
+// 运行时浏览器（B 方案）：HTTP server 在 App 进程，所有 runtime 查询通过 bridge 在 SpringBoard 执行。
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#import <arpa/inet.h>
+#import <netinet/in.h>
+#import <sys/socket.h>
+#import <unistd.h>
+#import <ifaddrs.h>
+#import "Bridge.h"
+
+static int g_n2i_srv_fd = -1;
+static dispatch_source_t g_n2i_srv_src;
+static dispatch_queue_t g_n2i_srv_q;
+static NSString *g_n2i_srv_classes_json;   // cached /api/classes
+static NSMutableDictionary<NSString *, NSData *> *g_n2i_class_cache;
+static unsigned short g_n2i_srv_port;
+
+// ---------------- bridge helpers ----------------
+// 从 SpringBoard 远端地址读 n 字节到本地（通过 scratch 共享内存）
+static void n2i_remote_read(void *dst, uint64_t src, size_t n) {
+    if (!n) return;
+    size_t off = 0;
+    while (off < n) {
+        size_t chunk = n - off; if (chunk > 0x8000) chunk = 0x8000;
+        uint64_t t; void *l = rl_scratch(chunk, &t);
+        if (!l) { memset((char *)dst + off, 0, chunk); off += chunk; continue; }
+        rl_c("memcpy", 3, t, src + (uint64_t)off, (uint64_t)chunk);
+        memcpy((char *)dst + off, l, chunk);
+        off += chunk;
+    }
+}
+static uint64_t n2i_remote_malloc(size_t n) { return rl_c("malloc", 1, (uint64_t)n); }
+static void n2i_remote_free(uint64_t p) { if (p) rl_c("free", 1, p); }
+
+static NSArray<NSString *> *n2i_sb_class_names(void) {
+    NSMutableArray *out = [NSMutableArray array];
+    uint64_t total = rl_c("objc_getClassList", 2, 0ull, 0ull);
+    if (!total || total > 1000000) return out;
+    uint64_t buf = n2i_remote_malloc((size_t)(total + 8) * sizeof(uint64_t));
+    if (!buf) return out;
+    uint64_t got = rl_c("objc_getClassList", 2, buf, total);
+    if (got > total) got = total;
+    // 分块读 class 指针
+    const uint64_t chunk = 4096;
+    uint64_t *tmp = (uint64_t *)malloc(sizeof(uint64_t) * chunk);
+    for (uint64_t i = 0; i < got; i += chunk) {
+        uint64_t c = got - i; if (c > chunk) c = chunk;
+        n2i_remote_read(tmp, buf + i * 8, (size_t)(c * 8));
+        for (uint64_t k = 0; k < c; k++) {
+            uint64_t cls = tmp[k]; if (!cls) continue;
+            NSString *nm = rl_string(rl_c("class_getName", 1, cls));
+            if (nm.length) [out addObject:nm];
+        }
+    }
+    free(tmp);
+    n2i_remote_free(buf);
+    [out sortUsingSelector:@selector(compare:)];
+    return out;
+}
+
+static NSString *n2i_class_name_of(uint64_t cls) {
+    if (!cls) return nil;
+    return rl_string(rl_c("class_getName", 1, cls));
+}
+
+// 取一个类（或元类）的方法列表：[{ "name":sel, "types":enc }]
+static NSArray<NSDictionary *> *n2i_methods(uint64_t target) {
+    NSMutableArray *out = [NSMutableArray array];
+    if (!target) return out;
+    uint64_t cntAddr; uint32_t *cntBuf = (uint32_t *)rl_scratch(16, &cntAddr);
+    if (!cntBuf) return out;
+    uint64_t list = rl_c("class_copyMethodList", 2, target, cntAddr);
+    uint32_t cnt = *cntBuf;
+    if (!list || !cnt) return out;
+    uint64_t *tmp = (uint64_t *)malloc(sizeof(uint64_t) * cnt);
+    n2i_remote_read(tmp, list, (size_t)(cnt * 8));
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint64_t m = tmp[i]; if (!m) continue;
+        uint64_t sel = rl_c("method_getName", 1, m);
+        const char *sn = sel ? (const char *)rl_c("sel_getName", 1, sel) : NULL;
+        // sel_getName 返回的字符串在 SB 里；用 rl_string 读
+        NSString *name = sn ? rl_string((uint64_t)sn) : nil;
+        NSString *types = rl_string(rl_c("method_getTypeEncoding", 1, m));
+        if (name.length) [out addObject:@{ @"name": name, @"types": types ?: @"" }];
+    }
+    free(tmp);
+    rl_c("free", 1, list);
+    return out;
+}
+
+// ivars: [{name,type,offset}]
+static NSArray<NSDictionary *> *n2i_ivars(uint64_t cls) {
+    NSMutableArray *out = [NSMutableArray array];
+    uint64_t cntAddr; uint32_t *cntBuf = (uint32_t *)rl_scratch(16, &cntAddr);
+    if (!cntBuf) return out;
+    uint64_t list = rl_c("class_copyIvarList", 2, cls, cntAddr);
+    uint32_t cnt = *cntBuf;
+    if (!list || !cnt) return out;
+    uint64_t *tmp = (uint64_t *)malloc(sizeof(uint64_t) * cnt);
+    n2i_remote_read(tmp, list, (size_t)(cnt * 8));
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint64_t iv = tmp[i]; if (!iv) continue;
+        const char *nm = (const char *)rl_c("ivar_getName", 1, iv);
+        const char *ty = (const char *)rl_c("ivar_getTypeEncoding", 1, iv);
+        NSString *name = nm ? rl_string((uint64_t)nm) : nil;
+        NSString *type = ty ? rl_string((uint64_t)ty) : nil;
+        int64_t off = (int64_t)rl_c("ivar_getOffset", 1, iv);
+        if (name.length) [out addObject:@{ @"name": name, @"type": type ?: @"", @"offset": @(off) }];
+    }
+    free(tmp);
+    rl_c("free", 1, list);
+    return out;
+}
+
+// properties: [{name,attrs}]
+static NSArray<NSDictionary *> *n2i_properties(uint64_t cls) {
+    NSMutableArray *out = [NSMutableArray array];
+    uint64_t cntAddr; uint32_t *cntBuf = (uint32_t *)rl_scratch(16, &cntAddr);
+    if (!cntBuf) return out;
+    uint64_t list = rl_c("class_copyPropertyList", 2, cls, cntAddr);
+    uint32_t cnt = *cntBuf;
+    if (!list || !cnt) return out;
+    uint64_t *tmp = (uint64_t *)malloc(sizeof(uint64_t) * cnt);
+    n2i_remote_read(tmp, list, (size_t)(cnt * 8));
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint64_t p = tmp[i]; if (!p) continue;
+        const char *nm = (const char *)rl_c("property_getName", 1, p);
+        const char *at = (const char *)rl_c("property_getAttributes", 1, p);
+        NSString *name = nm ? rl_string((uint64_t)nm) : nil;
+        NSString *attrs = at ? rl_string((uint64_t)at) : nil;
+        if (name.length) [out addObject:@{ @"name": name, @"attrs": attrs ?: @"" }];
+    }
+    free(tmp);
+    rl_c("free", 1, list);
+    return out;
+}
+
+static NSDictionary *n2i_class_detail(NSString *className) {
+    uint64_t cls = rl_c("objc_getClass", 1, rl_cstr(className.UTF8String));
+    if (!cls) return @{ @"error": @"class not found" };
+    uint64_t sup = rl_c("class_getSuperclass", 1, cls);
+    uint64_t meta = rl_c("object_getClass", 1, cls);
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    d[@"name"] = className;
+    d[@"superclass"] = n2i_class_name_of(sup) ?: @"";
+    d[@"instanceMethods"] = n2i_methods(cls);
+    d[@"classMethods"] = n2i_methods(meta);
+    d[@"ivars"] = n2i_ivars(cls);
+    d[@"properties"] = n2i_properties(cls);
+    d[@"meta"] = n2i_class_name_of(meta) ?: @"";
+    return d;
+}
+
+// ---------------- HTTP ----------------
+static NSData *n2i_json(id obj) {
+    return [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil] ?: [NSData data];
+}
+
+static NSString *const kN2IWebPage =
+@"<!DOCTYPE html><html lang=\"zh\"><head><meta charset=\"utf-8\">"
+"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+"<title>SpringBoard Runtime</title>"
+"<style>body{font-family:-apple-system,Menlo,monospace;background:#111;color:#eee;margin:0;padding:12px}"
+"h1{font-size:16px;margin:0 0 8px}#q{width:100%;box-sizing:border-box;padding:8px;font-size:15px;border-radius:8px;border:1px solid #444;background:#222;color:#eee}"
+"ul{list-style:none;padding:0;margin:8px 0}li{padding:4px 2px;border-bottom:1px solid #222;cursor:pointer;color:#9cf}"
+"li:hover{background:#1a1a1a}#det{white-space:pre-wrap;font-size:12px;color:#cfc;background:#1a1a1a;padding:8px;border-radius:8px;min-height:40px}"
+".m{color:#8f8}.t{color:#888;font-size:11px}</style></head><body>"
+"<h1>SpringBoard Objective-C Runtime</h1>"
+"<input id=\"q\" placeholder=\"搜索 class...\">"
+"<div id=\"status\" class=\"t\"></div><ul id=\"list\"></ul><pre id=\"det\"></pre>"
+"<script>"
+"let all=[],shown=[];"
+"function esc(s){return s.replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]))}"
+"function render(){let q=document.getElementById('q').value.toLowerCase();"
+"shown=all.filter(x=>x.toLowerCase().includes(q)).slice(0,300);"
+"document.getElementById('status').textContent=all.length+' classes, showing '+shown.length;"
+"document.getElementById('list').innerHTML=shown.map(n=>'<li data-n=\"'+esc(n)+'\">'+esc(n)+'</li>').join('');}"
+"document.getElementById('q').oninput=render;"
+"document.getElementById('list').onclick=e=>{let n=e.target.dataset.n;if(!n)return;"
+"document.getElementById('det').textContent='loading '+n+' ...';"
+"fetch('/api/class?name='+encodeURIComponent(n)).then(r=>r.json()).then(d=>{"
+"let s='class '+d.name+(d.superclass?' : '+d.superclass:'')+'\\n';"
+"s+='\\n== instance methods ==\\n'+d.instanceMethods.map(m=>'  - '+m.name+'  '+m.types).join('\\n')+'\\n';"
+"s+='\\n== class methods ==\\n'+d.classMethods.map(m=>'  + '+m.name+'  '+m.types).join('\\n')+'\\n';"
+"s+='\\n== ivars ==\\n'+d.ivars.map(i=>'  '+i.type+' '+i.name+' @'+i.offset).join('\\n')+'\\n';"
+"s+='\\n== properties ==\\n'+d.properties.map(p=>'  '+p.name+'  '+p.attrs).join('\\n');"
+"document.getElementById('det').textContent=s;});};"
+"fetch('/api/classes').then(r=>r.json()).then(d=>{all=d.classes||[];render();});"
+"</script></body></html>";
+
+static void n2i_srv_handle(int fd) {
+    char buf[8192]; size_t used = 0;
+    while (used < sizeof buf - 1) {
+        ssize_t r = recv(fd, buf + used, sizeof buf - 1 - used, 0);
+        if (r <= 0) break;
+        used += (size_t)r; buf[used] = 0;
+        if (strstr(buf, "\r\n\r\n")) break;
+    }
+    char method[16] = {0}, path[1024] = {0};
+    sscanf(buf, "%15s %1023s", method, path);
+    char *qs = strchr(path, '?');
+    char query[1024] = {0};
+    if (qs) { strncpy(query, qs + 1, sizeof(query) - 1); *qs = 0; }
+
+    NSData *body = nil; const char *ctype = "application/json";
+    if (strcmp(path, "/") == 0) {
+        body = [kN2IWebPage dataUsingEncoding:NSUTF8StringEncoding];
+        ctype = "text/html; charset=utf-8";
+    } else if (strcmp(path, "/api/classes") == 0) {
+        if (!g_n2i_srv_classes_json) {
+            NSArray *names = n2i_sb_class_names();
+            NSData *j = n2i_json(@{ @"count": @(names.count), @"classes": names });
+            if (j) g_n2i_srv_classes_json = [[NSString alloc] initWithData:j encoding:NSUTF8StringEncoding];
+        }
+        body = [g_n2i_srv_classes_json dataUsingEncoding:NSUTF8StringEncoding];
+    } else if (strcmp(path, "/api/class") == 0) {
+        NSString *name = nil; char *p = strstr(query, "name=");
+        if (p) { p += 5; char *amp = strchr(p, '&'); if (amp) *amp = 0;
+            // URL decode（简单处理 %XX）
+            char dec[512]; size_t k = 0;
+            for (char *s = p; *s && k < sizeof dec - 1; s++) {
+                if (*s == '%' && s[1] && s[2]) { char h[3] = { s[1], s[2], 0 }; dec[k++] = (char)strtol(h, NULL, 16); s += 2; }
+                else dec[k++] = *s;
+            }
+            dec[k] = 0; name = [NSString stringWithUTF8String:dec];
+        }
+        if (name.length) {
+            if (!g_n2i_class_cache) g_n2i_class_cache = [NSMutableDictionary dictionary];
+            NSData *cached = g_n2i_class_cache[name];
+            if (!cached) { cached = n2i_json(n2i_class_detail(name)); if (cached) g_n2i_class_cache[name] = cached; }
+            body = cached;
+        } else body = n2i_json(@{ @"error": @"missing name" });
+    } else {
+        body = n2i_json(@{ @"error": @"not found" });
+    }
+    if (!body) body = [NSData data];
+    char hdr[512];
+    int hn = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %lu\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", ctype, (unsigned long)body.length);
+    send(fd, hdr, (size_t)hn, 0);
+    const uint8_t *b = body.bytes; size_t left = body.length;
+    while (left > 0) { ssize_t s = send(fd, b, left, 0); if (s <= 0) break; b += s; left -= (size_t)s; }
+    close(fd);
+}
+
+// ---------------- lifecycle ----------------
+BOOL N2IRuntimeServerIsRunning(void) { return g_n2i_srv_fd >= 0; }
+unsigned short N2IRuntimeServerPort(void) { return g_n2i_srv_port; }
+
+void N2IRuntimeServerStop(void) {
+    if (g_n2i_srv_src) { dispatch_source_cancel(g_n2i_srv_src); g_n2i_srv_src = nil; }
+    if (g_n2i_srv_fd >= 0) { close(g_n2i_srv_fd); g_n2i_srv_fd = -1; }
+    g_n2i_srv_port = 0; g_n2i_srv_classes_json = nil; g_n2i_class_cache = nil;
+}
+
+int N2IRuntimeServerStart(unsigned short port) {
+    if (g_n2i_srv_fd >= 0) return 0;
+    int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) return -1;
+    int one = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in a = {0}; a.sin_len = sizeof a; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY); a.sin_port = htons(port);
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, 8)) { close(fd); return -2; }
+    g_n2i_srv_fd = fd; g_n2i_srv_port = port;
+    g_n2i_srv_q = dispatch_queue_create("n2i.rtserver", DISPATCH_QUEUE_CONCURRENT);
+    g_n2i_srv_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, g_n2i_srv_q);
+    dispatch_source_set_event_handler(g_n2i_srv_src, ^{
+        int c = accept(fd, NULL, NULL);
+        if (c >= 0) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ n2i_srv_handle(c); });
+    });
+    dispatch_resume(g_n2i_srv_src);
+    return 0;
+}
+
+NSString *N2IRuntimeServerLocalIP(void) {
+    struct ifaddrs *ifa; if (getifaddrs(&ifa) != 0) return nil;
+    NSString *ip = nil;
+    for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+        if (strcmp(p->ifa_name, "en0") != 0 && strcmp(p->ifa_name, "pdp_ip0") != 0) continue;
+        char s[INET_ADDRSTRLEN]; struct sockaddr_in *in = (struct sockaddr_in *)p->ifa_addr;
+        if (inet_ntop(AF_INET, &in->sin_addr, s, sizeof s)) { ip = [NSString stringWithUTF8String:s]; if (strcmp(p->ifa_name, "en0")==0) break; }
+    }
+    freeifaddrs(ifa);
+    return ip;
+}

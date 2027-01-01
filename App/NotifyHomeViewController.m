@@ -18,6 +18,7 @@ extern bool notif_to_island_is_running(void);
 extern double g_inj_latest;
 extern int g_inj_ready;
 extern int g_inj_livecontainer;
+extern bool n2i_is_jinsb_running(void);
 #import "KeepRunning.h"
 extern int g_inj_need_respring;
 
@@ -631,6 +632,16 @@ static NSString *n2i_respring_html(void) {
             start_notif_to_island();
             keep_injected();
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ keep_settled(); });
+            if (n2i_is_jinsb_running()) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"检测到 jinsb 正在运行"
+                        message:@"jinsb 和本 App 都会往同一个 SpringBoard 注入引擎，同时运行容易冲突（SpringBoard / 设备重启）。\n\n建议只保留一个在用：先把 jinsb 完全退出，或在这里点 STOP 停掉本 App 的注入。"
+                        preferredStyle:UIAlertControllerStyleAlert];
+                    [a addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+                    UIViewController *p = self.tabBarController ?: self;
+                    [p presentViewController:a animated:YES completion:nil];
+                });
+            }
             app_log("[N2I] notification route active");
             self.connectionHintLabel.hidden = YES;
             [self setStatus:@"ACTIVE" active:YES busy:NO];

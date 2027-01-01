@@ -1648,3 +1648,19 @@ void stop_notif_to_island_and_wait(void) {
     if (rl_on_tweak_thread()) stop_on_main_cb(NULL);
     else dispatch_sync_f(rl_tweak_queue(), NULL, stop_on_main_cb);
 }
+
+// 兼容性检查：jinsb App 是否在运行（它的注入引擎和我们的桥挂在同一个 SpringBoard 上，同时跑会互相冲突）
+bool n2i_is_jinsb_running(void) {
+    @try {
+        id ctrlCls = C("SBApplicationController");
+        if (!ctrlCls || !responds(ctrlCls, "sharedInstance")) return false;
+        id ctrl = ((msg_id_0_t)objc_msgSend)(ctrlCls, S("sharedInstance"));
+        if (!ctrl || !responds(ctrl, "applicationWithBundleIdentifier:")) return false;
+        id app = ((msg_id_1_t)objc_msgSend)(ctrl, S("applicationWithBundleIdentifier:"), NSSTR("com.34306.jinsb"));
+        if (!app) return false;
+        id st = responds(app, "processState") ? ((msg_id_0_t)objc_msgSend)(app, S("processState")) : nil;
+        if (!st) return false;
+        unsigned long pid = responds(st, "pid") ? (unsigned long)((msg_uint_0_t)objc_msgSend)(st, S("pid")) : 0;
+        return pid > 0;
+    } @catch (id e) { (void)e; return false; }
+}
