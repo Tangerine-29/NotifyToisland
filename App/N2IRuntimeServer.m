@@ -320,6 +320,174 @@ done:
     return @{ @"count": @(out.count), @"methods": out };
 }
 
+
+// ---------------- object registry + UI hierarchy + inspect/invoke ----------------
+static NSMutableDictionary<NSString *, NSNumber *> *g_n2i_reg;   // "objN" -> remote pointer
+static NSMutableArray<NSString *> *g_n2i_reg_order;
+
+static NSString *n2i_register_obj(uint64_t p) {
+    if (!p) return nil;
+    if (!g_n2i_reg) { g_n2i_reg = [NSMutableDictionary dictionary]; g_n2i_reg_order = [NSMutableArray array]; }
+    for (NSString *k in g_n2i_reg_order) if (g_n2i_reg[k].unsignedLongLongValue == p) return k;
+    if (g_n2i_reg_order.count >= 4000) return nil;
+    NSString *k = [NSString stringWithFormat:@"obj%lu", (unsigned long)(g_n2i_reg_order.count + 1)];
+    g_n2i_reg[k] = @(p); [g_n2i_reg_order addObject:k];
+    return k;
+}
+static uint64_t n2i_obj_for_id(NSString *oid) {
+    NSNumber *n = oid.length ? g_n2i_reg[oid] : nil;
+    return n ? n.unsignedLongLongValue : 0;
+}
+static NSString *n2i_desc(uint64_t o) {
+    if (!o) return @"";
+    uint64_t s = rl_m(o, "description", 0);
+    if (!s) return @"";
+    uint64_t cs = rl_m(s, "UTF8String", 0);
+    return cs ? rl_string(cs) : @"";
+}
+static NSString *n2i_clsname(uint64_t o) {
+    if (!o) return @"";
+    uint64_t c = rl_c("object_getClass", 1, o);
+    uint64_t nm = c ? rl_c("class_getName", 1, c) : 0;
+    return nm ? rl_string(nm) : @"";
+}
+
+static NSDictionary *n2i_view_node(uint64_t v, NSInteger depth, NSInteger maxDepth, NSInteger *nodes, NSInteger maxNodes) {
+    if (!v || *nodes >= maxNodes) return nil;
+    (*nodes)++;
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    d[@"objectId"] = n2i_register_obj(v) ?: @"";
+    d[@"className"] = n2i_clsname(v) ?: @"";
+    d[@"description"] = n2i_desc(v) ?: @"";
+    if (depth < maxDepth) {
+        uint64_t subs = rl_m(v, "subviews", 0);
+        if (subs) {
+            uint64_t n = rl_m(subs, "count", 0);
+            NSMutableArray *ch = [NSMutableArray array];
+            for (uint64_t i = 0; i < n && *nodes < maxNodes; i++) {
+                uint64_t sv = rl_m(subs, "objectAtIndex:", 1, i);
+                NSDictionary *nd = n2i_view_node(sv, depth + 1, maxDepth, nodes, maxNodes);
+                if (nd) [ch addObject:nd];
+            }
+            if (ch.count) d[@"subviews"] = ch;
+        }
+    }
+    return d;
+}
+
+static NSDictionary *n2i_ui_hierarchy(NSInteger maxDepth, NSInteger maxNodes, BOOL includeViews) {
+    if (maxDepth <= 0 || maxDepth > 30) maxDepth = 6;
+    if (maxNodes <= 0 || maxNodes > 5000) maxNodes = 500;
+    NSMutableArray<NSNumber *> *winPtrs = [NSMutableArray array];
+    uint64_t app = rl_m(rl_class("UIApplication"), "sharedApplication", 0);
+    if (app) {
+        uint64_t scenes = rl_m(app, "connectedScenes", 0);
+        if (scenes) {
+            uint64_t arr = rl_m(scenes, "allObjects", 0);
+            uint64_t n = arr ? rl_m(arr, "count", 0) : 0;
+            for (uint64_t i = 0; i < n && i < 32; i++) {
+                uint64_t sc = rl_m(arr, "objectAtIndex:", 1, i);
+                uint64_t wins = sc ? rl_m(sc, "windows", 0) : 0;
+                uint64_t wn = wins ? rl_m(wins, "count", 0) : 0;
+                for (uint64_t j = 0; j < wn && j < 32; j++) [winPtrs addObject:@(rl_m(wins, "objectAtIndex:", 1, j))];
+            }
+        }
+        if (!winPtrs.count) {
+            uint64_t wins = rl_m(app, "windows", 0);
+            uint64_t wn = wins ? rl_m(wins, "count", 0) : 0;
+            for (uint64_t j = 0; j < wn && j < 32; j++) [winPtrs addObject:@(rl_m(wins, "objectAtIndex:", 1, j))];
+        }
+    }
+    NSMutableArray *wins = [NSMutableArray array];
+    NSInteger nodes = 0;
+    for (NSNumber *w in winPtrs) {
+        NSDictionary *nd = n2i_view_node(w.unsignedLongLongValue, 0, includeViews ? maxDepth : 0, &nodes, maxNodes);
+        if (nd) [wins addObject:nd];
+    }
+    return @{ @"windowCount": @(wins.count), @"nodeCount": @(nodes), @"windows": wins };
+}
+
+static NSDictionary *n2i_inspect_object(NSString *oid, NSString *cn) {
+    uint64_t obj = oid.length ? n2i_obj_for_id(oid) : 0;
+    uint64_t cls = 0;
+    if (!obj && cn.length) cls = rl_c("objc_getClass", 1, rl_cstr(cn.UTF8String));
+    if (!obj && !cls) return @{ @"error": @"object not found (pass objectId or className)" };
+    if (!cls) cls = rl_c("object_getClass", 1, obj);
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    d[@"className"] = n2i_clsname(obj ? obj : cls) ?: @"";
+    if (obj) { d[@"objectId"] = oid; d[@"description"] = n2i_desc(obj) ?: @""; }
+    d[@"ivars"] = n2i_ivars(cls) ?: @[];
+    d[@"properties"] = n2i_properties(cls) ?: @[];
+    return d;
+}
+
+static NSDictionary *n2i_find_live_objects(NSString *cn, NSInteger limit) {
+    if (limit <= 0 || limit > 500) limit = 100;
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *k in g_n2i_reg_order) {
+        uint64_t p = g_n2i_reg[k].unsignedLongLongValue;
+        NSString *c = n2i_clsname(p);
+        if (cn.length && ![c isEqualToString:cn]) continue;
+        [out addObject:@{ @"objectId": k, @"className": c ?: @"", @"description": n2i_desc(p) ?: @"" }];
+        if ((NSInteger)out.count >= limit) break;
+    }
+    return @{ @"count": @(out.count), @"objects": out };
+}
+
+static NSDictionary *n2i_invoke_method(NSDictionary *argsdict) {
+    NSString *oid = [argsdict[@"objectId"] isKindOfClass:NSString.class] ? argsdict[@"objectId"] : nil;
+    NSString *cn = [argsdict[@"className"] isKindOfClass:NSString.class] ? argsdict[@"className"] : nil;
+    NSString *sel = [argsdict[@"selector"] isKindOfClass:NSString.class] ? argsdict[@"selector"] : @"";
+    NSArray *argArr = [argsdict[@"arguments"] isKindOfClass:NSArray.class] ? argsdict[@"arguments"] : @[];
+    uint64_t recv = oid.length ? n2i_obj_for_id(oid) : 0;
+    if (!recv && cn.length) recv = rl_c("objc_getClass", 1, rl_cstr(cn.UTF8String));
+    if (!recv) return @{ @"error": @"receiver not found (objectId or className)" };
+    if (!sel.length) return @{ @"error": @"missing selector" };
+    if (argArr.count > 6) return @{ @"error": @"at most 6 arguments are supported" };
+    uint64_t selU = rl_sel(sel.UTF8String);
+    uint64_t objCls = rl_c("object_getClass", 1, recv);
+    uint64_t m = rl_c("class_getInstanceMethod", 2, objCls, selU);
+    NSString *ty = m ? rl_string(rl_c("method_getTypeEncoding", 1, m)) : nil;
+    char rt = ty.length ? ty.UTF8String[0] : '?';
+
+    NSMutableArray *owned = [NSMutableArray array];
+    uint64_t av[6] = {0};
+    for (NSUInteger i = 0; i < argArr.count; i++) {
+        id a = argArr[i];
+        if ([a isKindOfClass:NSString.class]) av[i] = rl_export(a, owned);
+        else if ([a isKindOfClass:NSNumber.class]) av[i] = [a unsignedLongLongValue];
+        else if ([a isKindOfClass:NSDictionary.class]) {
+            if ([a[@"class"] isKindOfClass:NSString.class]) av[i] = rl_c("objc_getClass", 1, rl_cstr([a[@"class"] UTF8String]));
+            else if ([a[@"objectId"] isKindOfClass:NSString.class]) av[i] = n2i_obj_for_id(a[@"objectId"]);
+            else if ([a[@"selector"] isKindOfClass:NSString.class]) av[i] = rl_sel([a[@"selector"] UTF8String]);
+        }
+    }
+    uint64_t r = 0;
+    const char *s = sel.UTF8String;
+    switch (argArr.count) {
+        case 0: r = rl_m(recv, s, 0); break;
+        case 1: r = rl_m(recv, s, 1, av[0]); break;
+        case 2: r = rl_m(recv, s, 2, av[0], av[1]); break;
+        case 3: r = rl_m(recv, s, 3, av[0], av[1], av[2]); break;
+        case 4: r = rl_m(recv, s, 4, av[0], av[1], av[2], av[3]); break;
+        case 5: r = rl_m(recv, s, 5, av[0], av[1], av[2], av[3], av[4]); break;
+        case 6: r = rl_m(recv, s, 6, av[0], av[1], av[2], av[3], av[4], av[5]); break;
+    }
+    NSMutableDictionary *res = [NSMutableDictionary dictionary];
+    res[@"returnType"] = ty ?: @"";
+    if (rt == '@') {
+        res[@"result"] = n2i_desc(r) ?: @"";
+        if (r) res[@"objectId"] = n2i_register_obj(r) ?: @"";
+        else res[@"result"] = @"(nil)";
+    } else if (strchr("qQiIsSCB", rt)) {
+        res[@"result"] = @((long long)r);
+    } else {
+        res[@"resultRaw"] = [NSString stringWithFormat:@"0x%llx", r];
+    }
+    rl_release_owned(owned);
+    return res;
+}
+
 // ---------------- HTTP ----------------
 static NSData *n2i_json(id obj) {
     return [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil] ?: [NSData data];
@@ -387,6 +555,14 @@ static NSArray<NSDictionary *> *n2i_mcp_tools(void) {
            @"inputSchema": @{ @"type": @"object", @"properties": @{ @"address": @{ @"type": @[ @"string", @"integer" ] } }, @"required": @[ @"address" ] } },
         @{ @"name": @"resolve_method_implementation", @"title": @"Resolve method implementation", @"description": @"Read the current IMP of a method and symbolicate it.",
            @"inputSchema": @{ @"type": @"object", @"properties": @{ @"className": @{ @"type": @"string" }, @"selector": @{ @"type": @"string" }, @"kind": @{ @"type": @"string", @"enum": @[ @"instance", @"class" ] } }, @"required": @[ @"className", @"selector" ] } },
+        @{ @"name": @"get_ui_hierarchy", @"title": @"Get UI hierarchy", @"description": @"Capture SpringBoard's windows / scenes view hierarchy and register returned object IDs.",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"maxDepth": @{ @"type": @"integer", @"minimum": @1, @"maximum": @30 }, @"maxNodes": @{ @"type": @"integer", @"minimum": @1, @"maximum": @5000 }, @"includeViews": @{ @"type": @"boolean" } } } },
+        @{ @"name": @"inspect_object", @"title": @"Inspect object", @"description": @"Inspect a registered live object (objectId) or a class (className) and its ivars.",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"objectId": @{ @"type": @"string" }, @"className": @{ @"type": @"string" } } } },
+        @{ @"name": @"find_live_objects", @"title": @"Find discovered live objects", @"description": @"Find weakly-held live objects previously discovered through UI inspection or method results.",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"className": @{ @"type": @"string" }, @"limit": @{ @"type": @"integer", @"minimum": @1, @"maximum": @500 } } } },
+        @{ @"name": @"invoke_method", @"title": @"Invoke Objective-C method", @"description": @"DANGEROUS: Invoke a class or registered object method (up to 6 integer/pointer/string arguments).",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"className": @{ @"type": @"string" }, @"objectId": @{ @"type": @"string" }, @"selector": @{ @"type": @"string" }, @"arguments": @{ @"type": @"array", @"items": @{} } }, @"required": @[ @"selector" ] } },
     ];
 }
 
@@ -503,6 +679,25 @@ static NSDictionary *n2i_mcp_call(NSString *name, NSDictionary *args) {
         NSString *kd = [args[@"kind"] isKindOfClass:NSString.class] ? args[@"kind"] : @"any";
         NSInteger limit = [args[@"limit"] respondsToSelector:@selector(integerValue)] ? [args[@"limit"] integerValue] : 50;
         return n2i_search_methods_global(q, cq, kd, limit);
+    }
+    if ([name isEqualToString:@"get_ui_hierarchy"]) {
+        NSInteger md = [args[@"maxDepth"] respondsToSelector:@selector(integerValue)] ? [args[@"maxDepth"] integerValue] : 6;
+        NSInteger mn = [args[@"maxNodes"] respondsToSelector:@selector(integerValue)] ? [args[@"maxNodes"] integerValue] : 500;
+        BOOL iv = args[@"includeViews"] ? [args[@"includeViews"] boolValue] : YES;
+        return n2i_ui_hierarchy(md, mn, iv);
+    }
+    if ([name isEqualToString:@"inspect_object"]) {
+        NSString *oid = [args[@"objectId"] isKindOfClass:NSString.class] ? args[@"objectId"] : nil;
+        NSString *cn = [args[@"className"] isKindOfClass:NSString.class] ? args[@"className"] : nil;
+        return n2i_inspect_object(oid, cn);
+    }
+    if ([name isEqualToString:@"find_live_objects"]) {
+        NSString *cn = [args[@"className"] isKindOfClass:NSString.class] ? args[@"className"] : nil;
+        NSInteger limit = [args[@"limit"] respondsToSelector:@selector(integerValue)] ? [args[@"limit"] integerValue] : 100;
+        return n2i_find_live_objects(cn, limit);
+    }
+    if ([name isEqualToString:@"invoke_method"]) {
+        return n2i_invoke_method(args);
     }
     return @{ @"error": [NSString stringWithFormat:@"unknown tool: %@", name] };
 }
