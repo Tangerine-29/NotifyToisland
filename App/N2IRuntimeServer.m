@@ -152,6 +152,174 @@ static NSDictionary *n2i_class_detail(NSString *className) {
     return d;
 }
 
+
+// ---------------- images / protocols / symbols  ----------------
+static NSArray<NSString *> *n2i_dyld_images(void) {
+    NSMutableArray *out = [NSMutableArray array];
+    uint32_t n = (uint32_t)rl_c("_dyld_image_count", 0);
+    for (uint32_t i = 0; i < n && i < 2000; i++) {
+        uint64_t p = rl_c("_dyld_get_image_name", 1, (uint64_t)i);
+        NSString *s = p ? rl_string(p) : nil; if (s.length) [out addObject:s];
+    }
+    return out;
+}
+
+static NSArray<NSString *> *n2i_classes_in_image(NSString *image, NSInteger limit) {
+    NSMutableArray *out = [NSMutableArray array];
+    uint64_t t; uint32_t *cb = rl_scratch(16, &t); if (!cb) return out;
+    uint64_t arr = rl_c("objc_copyClassNamesForImage", 2, rl_cstr(image.UTF8String), t);
+    uint32_t cnt = *cb;
+    if (!arr || !cnt) return out;
+    uint64_t *tmp = malloc(sizeof(uint64_t) * cnt);
+    n2i_remote_read(tmp, arr, (size_t)cnt * 8);
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (tmp[i]) { NSString *s = rl_string(tmp[i]); if (s.length) [out addObject:s]; }
+        if (limit > 0 && (NSInteger)out.count >= limit) break;
+    }
+    free(tmp); rl_c("free", 1, arr);
+    return out;
+}
+
+static NSArray<NSString *> *n2i_protocol_names(void) {
+    NSMutableArray *out = [NSMutableArray array];
+    uint64_t t; uint32_t *cb = rl_scratch(16, &t); if (!cb) return out;
+    uint64_t arr = rl_c("objc_copyProtocolList", 1, t);
+    uint32_t cnt = *cb;
+    if (!arr || !cnt) return out;
+    uint64_t *tmp = malloc(sizeof(uint64_t) * cnt);
+    n2i_remote_read(tmp, arr, (size_t)cnt * 8);
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (!tmp[i]) continue;
+        const char *nm = (const char *)rl_c("protocol_getName", 1, tmp[i]);
+        NSString *s = nm ? rl_string((uint64_t)nm) : nil; if (s.length) [out addObject:s];
+    }
+    free(tmp); rl_c("free", 1, arr);
+    [out sortUsingSelector:@selector(compare:)];
+    return out;
+}
+
+static NSDictionary *n2i_protocol_detail(NSString *name) {
+    uint64_t p = rl_c("objc_getProtocol", 1, rl_cstr(name.UTF8String));
+    if (!p) return @{ @"error": @"protocol not found" };
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    d[@"name"] = name;
+    // adopted
+    NSMutableArray *adopted = [NSMutableArray array];
+    { uint64_t t; uint32_t *cb = rl_scratch(16, &t);
+      uint64_t a = cb ? rl_c("protocol_copyProtocolList", 2, p, t) : 0; uint32_t c = cb ? *cb : 0;
+      if (a && c) { uint64_t *tmp = malloc(sizeof(uint64_t) * c); n2i_remote_read(tmp, a, (size_t)c * 8);
+        for (uint32_t i = 0; i < c; i++) { const char *nm = (const char *)rl_c("protocol_getName", 1, tmp[i]); NSString *s = nm ? rl_string((uint64_t)nm) : nil; if (s.length) [adopted addObject:s]; }
+        free(tmp); rl_c("free", 1, a); } }
+    d[@"adopted"] = adopted;
+    // properties
+    NSMutableArray *props = [NSMutableArray array];
+    { uint64_t t; uint32_t *cb = rl_scratch(16, &t);
+      uint64_t a = cb ? rl_c("protocol_copyPropertyList", 2, p, t) : 0; uint32_t c = cb ? *cb : 0;
+      if (a && c) { uint64_t *tmp = malloc(sizeof(uint64_t) * c); n2i_remote_read(tmp, a, (size_t)c * 8);
+        for (uint32_t i = 0; i < c; i++) { const char *nm = (const char *)rl_c("property_getName", 1, tmp[i]); const char *at = (const char *)rl_c("property_getAttributes", 1, tmp[i]);
+            NSString *s = nm ? rl_string((uint64_t)nm) : nil; NSString *sa = at ? rl_string((uint64_t)at) : nil;
+            if (s.length) [props addObject:@{ @"name": s, @"attrs": sa ?: @"" }]; }
+        free(tmp); rl_c("free", 1, a); } }
+    d[@"properties"] = props;
+    // methods: required/optional x instance/class
+    for (int req = 0; req < 2; req++) for (int inst = 0; inst < 2; inst++) {
+        NSMutableArray *arrOut = [NSMutableArray array];
+        uint64_t t; uint32_t *cb = rl_scratch(16, &t);
+        uint64_t a = cb ? rl_c("protocol_copyMethodDescriptionList", 4, p, (uint64_t)req, (uint64_t)inst, t) : 0;
+        uint32_t c = cb ? *cb : 0;
+        if (a && c) {
+            uint64_t *tmp = malloc(sizeof(uint64_t) * c * 2);
+            n2i_remote_read(tmp, a, (size_t)c * 16);
+            for (uint32_t i = 0; i < c; i++) {
+                uint64_t sel = tmp[i * 2], ty = tmp[i * 2 + 1];
+                const char *sn = sel ? (const char *)rl_c("sel_getName", 1, sel) : NULL;
+                NSString *nm = sn ? rl_string((uint64_t)sn) : nil;
+                NSString *ts = ty ? rl_string(ty) : nil;
+                if (nm.length) [arrOut addObject:@{ @"name": nm, @"types": ts ?: @"" }];
+            }
+            free(tmp); rl_c("free", 1, a);
+        }
+        d[[NSString stringWithFormat:@"%@%@Methods", req ? @"required" : @"optional", inst ? @"Instance" : @"Class"]] = arrOut;
+    }
+    return d;
+}
+
+static NSDictionary *n2i_dladdr_info(uint64_t addr) {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    d[@"address"] = [NSString stringWithFormat:@"0x%llx", addr];
+    uint64_t t; uint64_t *info = rl_scratch(64, &t);
+    if (info) {
+        memset(info, 0, 64);
+        if (rl_c("dladdr", 2, addr, t)) {
+            uint64_t fname = info[0], fbase = info[1], sname = info[2], saddr = info[3];
+            NSString *fn = fname ? rl_string(fname) : nil; if (fn.length) d[@"image"] = fn;
+            if (fbase) { d[@"imageBase"] = [NSString stringWithFormat:@"0x%llx", fbase];
+                if (addr >= fbase) d[@"offset"] = [NSString stringWithFormat:@"0x%llx", addr - fbase]; }
+            NSString *sn = sname ? rl_string(sname) : nil; if (sn.length) { d[@"symbol"] = sn; d[@"symbolAddress"] = [NSString stringWithFormat:@"0x%llx", saddr]; }
+        }
+    }
+    return d;
+}
+
+static NSDictionary *n2i_resolve_impl(NSString *cn, NSString *seln, NSString *kind) {
+    uint64_t cls = rl_c("objc_getClass", 1, rl_cstr(cn.UTF8String));
+    if (!cls) return @{ @"error": @"class not found" };
+    uint64_t target = [kind isEqualToString:@"class"] ? rl_c("object_getClass", 1, cls) : cls;
+    uint64_t sel = rl_c("sel_registerName", 1, rl_cstr(seln.UTF8String));
+    uint64_t m = rl_c("class_getInstanceMethod", 2, target, sel);
+    if (!m) return @{ @"error": @"method not found" };
+    uint64_t imp = rl_c("method_getImplementation", 1, m);
+    NSMutableDictionary *d = [n2i_dladdr_info(imp) mutableCopy];
+    d[@"className"] = cn; d[@"selector"] = seln; d[@"kind"] = kind.length ? kind : @"instance";
+    return d;
+}
+
+static uint64_t n2i_parse_addr(id v) {
+    if ([v isKindOfClass:NSNumber.class]) return [v unsignedLongLongValue];
+    if ([v isKindOfClass:NSString.class]) {
+        const char *s = [(NSString *)v UTF8String]; if (!s) return 0;
+        if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) return strtoull(s + 2, NULL, 16);
+        return strtoull(s, NULL, 10);
+    }
+    return 0;
+}
+
+static NSDictionary *n2i_search_methods_global(NSString *q, NSString *clsQ, NSString *kind, NSInteger limit) {
+    NSMutableArray *out = [NSMutableArray array];
+    NSString *ql = [q lowercaseString];
+    NSString *clq = clsQ.length ? [clsQ lowercaseString] : nil;
+    if (limit <= 0 || limit > 500) limit = 50;
+    for (NSString *cn in n2i_sb_class_names()) {
+        if (clq && [cn.lowercaseString rangeOfString:clq].location == NSNotFound) continue;
+        uint64_t cls = rl_c("objc_getClass", 1, rl_cstr(cn.UTF8String)); if (!cls) continue;
+        for (int side = 0; side < 2; side++) {
+            if (side == 0 && [kind isEqualToString:@"class"]) continue;
+            if (side == 1 && [kind isEqualToString:@"instance"]) continue;
+            uint64_t t; uint32_t *cb = rl_scratch(16, &t); if (!cb) continue;
+            uint64_t target = side ? rl_c("object_getClass", 1, cls) : cls;
+            uint64_t list = rl_c("class_copyMethodList", 2, target, t);
+            uint32_t cnt = *cb;
+            if (!list || !cnt) continue;
+            uint64_t *tmp = malloc(sizeof(uint64_t) * cnt);
+            n2i_remote_read(tmp, list, (size_t)cnt * 8);
+            for (uint32_t i = 0; i < cnt; i++) {
+                uint64_t m = tmp[i]; if (!m) continue;
+                uint64_t sel = rl_c("method_getName", 1, m);
+                const char *sn = sel ? (const char *)rl_c("sel_getName", 1, sel) : NULL;
+                NSString *nm = sn ? rl_string((uint64_t)sn) : nil;
+                if (nm.length && [nm.lowercaseString rangeOfString:ql].location != NSNotFound) {
+                    NSString *ts = rl_string(rl_c("method_getTypeEncoding", 1, m));
+                    [out addObject:@{ @"class": cn, @"kind": side ? @"class" : @"instance", @"name": nm, @"types": ts ?: @"" }];
+                    if ((NSInteger)out.count >= limit) { free(tmp); rl_c("free", 1, list); goto done; }
+                }
+            }
+            free(tmp); rl_c("free", 1, list);
+        }
+    }
+done:
+    return @{ @"count": @(out.count), @"methods": out };
+}
+
 // ---------------- HTTP ----------------
 static NSData *n2i_json(id obj) {
     return [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil] ?: [NSData data];
@@ -203,6 +371,22 @@ static NSArray<NSDictionary *> *n2i_mcp_tools(void) {
            @"inputSchema": @{ @"type": @"object", @"properties": @{ @"className": @{ @"type": @"string" }, @"query": @{ @"type": @"string" }, @"kind": @{ @"type": @"string", @"enum": @[ @"any", @"instance", @"class" ] } }, @"required": @[ @"className", @"query" ] } },
         @{ @"name": @"generate_class_header", @"title": @"Generate class header", @"description": @"Generate an Objective-C interface text from runtime metadata.",
            @"inputSchema": @{ @"type": @"object", @"properties": @{ @"className": @{ @"type": @"string" } }, @"required": @[ @"className" ] } },
+        @{ @"name": @"get_class_metadata", @"title": @"Get class metadata", @"description": @"Alias of get_runtime_class: ivars, properties, superclass, methods.",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"className": @{ @"type": @"string" } }, @"required": @[ @"className" ] } },
+        @{ @"name": @"search_runtime_methods_global", @"title": @"Search all runtime methods", @"description": @"Search selectors across all loaded classes (slow over the bridge; use query/classQuery to narrow).",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"query": @{ @"type": @"string" }, @"classQuery": @{ @"type": @"string" }, @"kind": @{ @"type": @"string", @"enum": @[ @"any", @"instance", @"class" ] }, @"limit": @{ @"type": @"integer", @"minimum": @1, @"maximum": @500 } }, @"required": @[ @"query" ] } },
+        @{ @"name": @"list_loaded_images", @"title": @"List loaded images", @"description": @"List loaded Mach-O images (paths) in SpringBoard.",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"query": @{ @"type": @"string" }, @"limit": @{ @"type": @"integer", @"minimum": @1, @"maximum": @2000 } } } },
+        @{ @"name": @"list_classes_in_image", @"title": @"List classes in image", @"description": @"List Objective-C classes belonging to a loaded image path.",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"image": @{ @"type": @"string" }, @"limit": @{ @"type": @"integer", @"minimum": @1, @"maximum": @5000 } }, @"required": @[ @"image" ] } },
+        @{ @"name": @"list_runtime_protocols", @"title": @"List protocols", @"description": @"List or search registered Objective-C protocols.",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"query": @{ @"type": @"string" }, @"limit": @{ @"type": @"integer", @"minimum": @1, @"maximum": @5000 } } } },
+        @{ @"name": @"get_runtime_protocol", @"title": @"Get protocol", @"description": @"Get adopted protocols, properties and required/optional methods of a protocol.",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"protocolName": @{ @"type": @"string" } }, @"required": @[ @"protocolName" ] } },
+        @{ @"name": @"symbolicate_address", @"title": @"Symbolicate address", @"description": @"Resolve an address (hex string or number) to image, offset and symbol via dladdr in SpringBoard.",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"address": @{ @"type": @[ @"string", @"integer" ] } }, @"required": @[ @"address" ] } },
+        @{ @"name": @"resolve_method_implementation", @"title": @"Resolve method implementation", @"description": @"Read the current IMP of a method and symbolicate it.",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"className": @{ @"type": @"string" }, @"selector": @{ @"type": @"string" }, @"kind": @{ @"type": @"string", @"enum": @[ @"instance", @"class" ] } }, @"required": @[ @"className", @"selector" ] } },
     ];
 }
 
@@ -264,6 +448,61 @@ static NSDictionary *n2i_mcp_call(NSString *name, NSDictionary *args) {
             }
         }
         return @{ @"count": @(out.count), @"methods": out };
+    }
+    if ([name isEqualToString:@"get_class_metadata"]) {
+        NSString *cls = [args[@"className"] isKindOfClass:NSString.class] ? args[@"className"] : @"";
+        return cls.length ? n2i_class_detail(cls) : @{ @"error": @"missing className" };
+    }
+    if ([name isEqualToString:@"list_loaded_images"]) {
+        NSString *q = [args[@"query"] isKindOfClass:NSString.class] ? [(NSString *)args[@"query"] lowercaseString] : nil;
+        NSInteger limit = [args[@"limit"] respondsToSelector:@selector(integerValue)] ? [args[@"limit"] integerValue] : 200;
+        if (limit <= 0 || limit > 2000) limit = 200;
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSString *im in n2i_dyld_images()) {
+            if (q.length && [im.lowercaseString rangeOfString:q].location == NSNotFound) continue;
+            [out addObject:im]; if ((NSInteger)out.count >= limit) break;
+        }
+        return @{ @"count": @(out.count), @"images": out };
+    }
+    if ([name isEqualToString:@"list_classes_in_image"]) {
+        NSString *im = [args[@"image"] isKindOfClass:NSString.class] ? args[@"image"] : @"";
+        NSInteger limit = [args[@"limit"] respondsToSelector:@selector(integerValue)] ? [args[@"limit"] integerValue] : 0;
+        if (!im.length) return @{ @"error": @"missing image" };
+        NSArray *c = n2i_classes_in_image(im, limit);
+        return @{ @"count": @(c.count), @"classes": c };
+    }
+    if ([name isEqualToString:@"list_runtime_protocols"]) {
+        NSString *q = [args[@"query"] isKindOfClass:NSString.class] ? [(NSString *)args[@"query"] lowercaseString] : nil;
+        NSInteger limit = [args[@"limit"] respondsToSelector:@selector(integerValue)] ? [args[@"limit"] integerValue] : 500;
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSString *pn in n2i_protocol_names()) {
+            if (q.length && [pn.lowercaseString rangeOfString:q].location == NSNotFound) continue;
+            [out addObject:pn]; if ((NSInteger)out.count >= limit) break;
+        }
+        return @{ @"count": @(out.count), @"protocols": out };
+    }
+    if ([name isEqualToString:@"get_runtime_protocol"]) {
+        NSString *pn = [args[@"protocolName"] isKindOfClass:NSString.class] ? args[@"protocolName"] : @"";
+        return pn.length ? n2i_protocol_detail(pn) : @{ @"error": @"missing protocolName" };
+    }
+    if ([name isEqualToString:@"symbolicate_address"]) {
+        uint64_t a = n2i_parse_addr(args[@"address"]);
+        return a ? n2i_dladdr_info(a) : @{ @"error": @"missing address" };
+    }
+    if ([name isEqualToString:@"resolve_method_implementation"]) {
+        NSString *cn = [args[@"className"] isKindOfClass:NSString.class] ? args[@"className"] : @"";
+        NSString *sn = [args[@"selector"] isKindOfClass:NSString.class] ? args[@"selector"] : @"";
+        NSString *kd = [args[@"kind"] isKindOfClass:NSString.class] ? args[@"kind"] : @"instance";
+        if (!cn.length || !sn.length) return @{ @"error": @"className and selector are required" };
+        return n2i_resolve_impl(cn, sn, kd);
+    }
+    if ([name isEqualToString:@"search_runtime_methods_global"]) {
+        NSString *q = [args[@"query"] isKindOfClass:NSString.class] ? args[@"query"] : @"";
+        if (!q.length) return @{ @"error": @"missing query" };
+        NSString *cq = [args[@"classQuery"] isKindOfClass:NSString.class] ? args[@"classQuery"] : nil;
+        NSString *kd = [args[@"kind"] isKindOfClass:NSString.class] ? args[@"kind"] : @"any";
+        NSInteger limit = [args[@"limit"] respondsToSelector:@selector(integerValue)] ? [args[@"limit"] integerValue] : 50;
+        return n2i_search_methods_global(q, cq, kd, limit);
     }
     return @{ @"error": [NSString stringWithFormat:@"unknown tool: %@", name] };
 }
