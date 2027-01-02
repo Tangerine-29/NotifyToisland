@@ -189,6 +189,119 @@ static NSString *const kN2IWebPage =
 "fetch('/api/classes').then(r=>r.json()).then(d=>{all=d.classes||[];render();});"
 "</script></body></html>";
 
+
+// ---------------- MCP (Streamable HTTP, /mcp) ----------------
+static NSArray<NSDictionary *> *n2i_mcp_tools(void) {
+    return @[
+        @{ @"name": @"runtime_health", @"title": @"Runtime health", @"description": @"SpringBoard runtime info and number of loaded Objective-C classes.",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{} } },
+        @{ @"name": @"list_runtime_classes", @"title": @"List classes", @"description": @"List or search loaded Objective-C class names in SpringBoard.",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"query": @{ @"type": @"string" }, @"limit": @{ @"type": @"integer", @"minimum": @1, @"maximum": @5000 } } } },
+        @{ @"name": @"get_runtime_class", @"title": @"Get class metadata", @"description": @"Superclass, instance/class methods, ivars and properties of a class.",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"className": @{ @"type": @"string" } }, @"required": @[ @"className" ] } },
+        @{ @"name": @"search_class_methods", @"title": @"Search class methods", @"description": @"Search instance/class methods of one class by substring.",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"className": @{ @"type": @"string" }, @"query": @{ @"type": @"string" }, @"kind": @{ @"type": @"string", @"enum": @[ @"any", @"instance", @"class" ] } }, @"required": @[ @"className", @"query" ] } },
+        @{ @"name": @"generate_class_header", @"title": @"Generate class header", @"description": @"Generate an Objective-C interface text from runtime metadata.",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"className": @{ @"type": @"string" } }, @"required": @[ @"className" ] } },
+    ];
+}
+
+static NSString *n2i_header_for_class(NSDictionary *d) {
+    if (!d || d[@"error"]) return @"";
+    NSMutableString *h = [NSMutableString stringWithFormat:@"@interface %@", d[@"name"]];
+    if ([d[@"superclass"] length]) [h appendFormat:@" : %@", d[@"superclass"]];
+    [h appendString:@"\n"];
+    for (NSDictionary *i in d[@"ivars"]) [h appendFormat:@"// ivar @%lld: %@ %@\n", [i[@"offset"] longLongValue], i[@"type"], i[@"name"]];
+    for (NSDictionary *p in d[@"properties"]) [h appendFormat:@"@property /* %@ */ id %@;\n", p[@"attrs"], p[@"name"]];
+    for (NSDictionary *m in d[@"instanceMethods"]) [h appendFormat:@"- %@\n", m[@"name"]];
+    for (NSDictionary *m in d[@"classMethods"]) [h appendFormat:@"+ %@\n", m[@"name"]];
+    [h appendString:@"@end\n"];
+    return h;
+}
+
+static NSDictionary *n2i_mcp_call(NSString *name, NSDictionary *args) {
+    if ([name isEqualToString:@"runtime_health"]) {
+        return @{ @"ok": @YES, @"server": @"NotifyToisland RuntimeBrowser", @"target": @"SpringBoard", @"classes": @(n2i_sb_class_names().count) };
+    }
+    if ([name isEqualToString:@"list_runtime_classes"]) {
+        NSString *q = [args[@"query"] isKindOfClass:NSString.class] ? [(NSString *)args[@"query"] lowercaseString] : nil;
+        NSInteger limit = [args[@"limit"] respondsToSelector:@selector(integerValue)] ? [args[@"limit"] integerValue] : 200;
+        if (limit <= 0 || limit > 5000) limit = 200;
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSString *n in n2i_sb_class_names()) {
+            if (q.length && [n.lowercaseString rangeOfString:q].location == NSNotFound) continue;
+            [out addObject:n]; if ((NSInteger)out.count >= limit) break;
+        }
+        return @{ @"count": @(out.count), @"classes": out };
+    }
+    if ([name isEqualToString:@"get_runtime_class"] || [name isEqualToString:@"generate_class_header"]) {
+        NSString *cls = [args[@"className"] isKindOfClass:NSString.class] ? args[@"className"] : @"";
+        if (!cls.length) return @{ @"error": @"missing className" };
+        NSDictionary *d = n2i_class_detail(cls);
+        if ([name isEqualToString:@"generate_class_header"]) return @{ @"header": n2i_header_for_class(d) };
+        return d ?: @{ @"error": @"no result" };
+    }
+    if ([name isEqualToString:@"search_class_methods"]) {
+        NSString *cls = [args[@"className"] isKindOfClass:NSString.class] ? args[@"className"] : @"";
+        NSString *q = [args[@"query"] isKindOfClass:NSString.class] ? [(NSString *)args[@"query"] lowercaseString] : @"";
+        NSString *kind = [args[@"kind"] isKindOfClass:NSString.class] ? args[@"kind"] : @"any";
+        if (!cls.length || !q.length) return @{ @"error": @"className and query are required" };
+        NSDictionary *d = n2i_class_detail(cls);
+        if (d[@"error"]) return d;
+        NSMutableArray *out = [NSMutableArray array];
+        if (![kind isEqualToString:@"class"]) {
+            for (NSDictionary *m in d[@"instanceMethods"]) {
+                NSString *mn = [m[@"name"] isKindOfClass:NSString.class] ? m[@"name"] : nil;
+                if (mn.length && [mn.lowercaseString rangeOfString:q].location != NSNotFound)
+                    [out addObject:@{ @"kind": @"instance", @"name": mn, @"types": m[@"types"] ?: @"" }];
+            }
+        }
+        if (![kind isEqualToString:@"instance"]) {
+            for (NSDictionary *m in d[@"classMethods"]) {
+                NSString *mn = [m[@"name"] isKindOfClass:NSString.class] ? m[@"name"] : nil;
+                if (mn.length && [mn.lowercaseString rangeOfString:q].location != NSNotFound)
+                    [out addObject:@{ @"kind": @"class", @"name": mn, @"types": m[@"types"] ?: @"" }];
+            }
+        }
+        return @{ @"count": @(out.count), @"methods": out };
+    }
+    return @{ @"error": [NSString stringWithFormat:@"unknown tool: %@", name] };
+}
+
+static NSData *n2i_mcp_response(id rid, id result) {
+    NSMutableDictionary *r = [NSMutableDictionary dictionary];
+    r[@"jsonrpc"] = @"2.0";
+    if (rid) r[@"id"] = rid;
+    if (result) r[@"result"] = result;
+    return n2i_json(r);
+}
+
+// returns nil for notifications (202, no body)
+static NSData *n2i_mcp_handle(NSData *bodyData) {
+    id req = nil;
+    if (bodyData.length) req = [NSJSONSerialization JSONObjectWithData:bodyData options:0 error:nil];
+    if (![req isKindOfClass:NSDictionary.class]) return n2i_json(@{ @"jsonrpc": @"2.0", @"error": @{ @"code": @-32700, @"message": @"parse error" } });
+    id rid = req[@"id"]; NSString *method = [req[@"method"] isKindOfClass:NSString.class] ? req[@"method"] : @"";
+    NSDictionary *params = [req[@"params"] isKindOfClass:NSDictionary.class] ? req[@"params"] : @{};
+    if ([method hasPrefix:@"notifications/"]) return [NSData data];   // notification: 202 empty
+    if ([method isEqualToString:@"initialize"]) {
+        return n2i_mcp_response(rid, @{ @"protocolVersion": @"2025-03-26", @"capabilities": @{ @"tools": @{} },
+            @"serverInfo": @{ @"name": @"NotifyToisland RuntimeBrowser", @"version": @"1.0" } });
+    }
+    if ([method isEqualToString:@"ping"]) return n2i_mcp_response(rid, @{});
+    if ([method isEqualToString:@"tools/list"]) return n2i_mcp_response(rid, @{ @"tools": n2i_mcp_tools() });
+    if ([method isEqualToString:@"tools/call"]) {
+        NSString *tn = [params[@"name"] isKindOfClass:NSString.class] ? params[@"name"] : @"";
+        NSDictionary *args = [params[@"arguments"] isKindOfClass:NSDictionary.class] ? params[@"arguments"] : @{};
+        NSDictionary *res = n2i_mcp_call(tn, args);
+        NSString *text = [[NSString alloc] initWithData:n2i_json(res ?: @{}) encoding:NSUTF8StringEncoding] ?: @"{}";
+        return n2i_mcp_response(rid, @{ @"content": @[ @{ @"type": @"text", @"text": text } ], @"isError": @([res[@"error"] boolValue]) });
+    }
+    NSMutableDictionary *e = [NSMutableDictionary dictionaryWithDictionary:@{ @"jsonrpc": @"2.0", @"error": @{ @"code": @-32601, @"message": @"method not found" } }];
+    if (rid) e[@"id"] = rid;
+    return n2i_json(e);
+}
+
 static void n2i_srv_handle(int fd) {
     char buf[8192]; size_t used = 0;
     while (used < sizeof buf - 1) {
@@ -206,12 +319,29 @@ static void n2i_srv_handle(int fd) {
             if (n > 1023) n = 1023; memcpy(path, p2, n);
         }
     }
+    // 读 POST 体（Content-Length）
+    NSMutableData *reqBody = [NSMutableData data];
+    {
+        char *cl = NULL; const char *h = strstr(buf, "\r\n\r\n");
+        // 简单找 Content-Length
+        char lc[8192]; size_t ll = (size_t)(h ? (h - buf) : (ssize_t)used); if (ll >= sizeof lc) ll = sizeof lc - 1;
+        memcpy(lc, buf, ll); lc[ll] = 0;
+        const char *p = strcasestr(lc, "content-length:");
+        if (p) cl = (char *)p + 15; long want = cl ? atol(cl) : 0; if (want > 4 * 1024 * 1024) want = 4 * 1024 * 1024;
+        size_t have = h ? used - (size_t)((h + 4) - buf) : 0;
+        if (h && have) [reqBody appendBytes:h + 4 length:have];
+        while ((long)reqBody.length < want) { char tmp[4096]; ssize_t r = recv(fd, tmp, sizeof tmp, 0); if (r <= 0) break; [reqBody appendBytes:tmp length:(NSUInteger)r]; }
+        if (!h && reqBody.length == 0) { } // no body
+    }
     char *qs = strchr(path, '?');
     char query[1024] = {0};
     if (qs) { size_t ql = strlen(qs + 1); if (ql > sizeof(query) - 1) ql = sizeof(query) - 1; memcpy(query, qs + 1, ql); query[ql] = 0; *qs = 0; }
 
-    NSData *body = nil; const char *ctype = "application/json";
-    if (strcmp(path, "/") == 0) {
+    NSData *body = nil; const char *ctype = "application/json"; int status = 200;
+    if (strcmp(path, "/mcp") == 0) {
+        NSData *r = n2i_mcp_handle(reqBody);
+        body = r; if (r.length == 0) { status = 202; }
+    } else if (strcmp(path, "/") == 0) {
         body = [kN2IWebPage dataUsingEncoding:NSUTF8StringEncoding];
         ctype = "text/html; charset=utf-8";
     } else if (strcmp(path, "/api/classes") == 0) {
@@ -243,7 +373,7 @@ static void n2i_srv_handle(int fd) {
     }
     if (!body) body = [NSData data];
     char hdr[512];
-    int hn = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %lu\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", ctype, (unsigned long)body.length);
+    int hn = snprintf(hdr, sizeof hdr, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", status, status == 202 ? "Accepted" : "OK", ctype, (unsigned long)body.length);
     send(fd, hdr, (size_t)hn, 0);
     const uint8_t *b = body.bytes; size_t left = body.length;
     while (left > 0) { ssize_t s = send(fd, b, left, 0); if (s <= 0) break; b += s; left -= (size_t)s; }
