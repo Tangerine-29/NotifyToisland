@@ -13,7 +13,9 @@ extern void rl_hook_orig(int token, uint8_t *frame, uint8_t *ret);
 typedef void (*rl_generic_hook_t)(void *ctx, const char *types, int token, uint8_t *frame, uint8_t *ret);
 extern int rl_hook_generic(Class cls, SEL sel, rl_generic_hook_t fn, void *ctx);
 extern int rl_parked(void);
+extern Class rl_object_getClass(id obj);
 
+static id n2i_json_safe(id v);
 static int g_n2i_srv_fd = -1;
 static dispatch_source_t g_n2i_srv_src;
 static dispatch_queue_t g_n2i_srv_q;
@@ -258,8 +260,9 @@ static NSDictionary *n2i_dladdr_info(uint64_t addr) {
         if (rl_c("dladdr", 2, addr, t)) {
             uint64_t fname = info[0], fbase = info[1], sname = info[2], saddr = info[3];
             NSString *fn = fname ? rl_string(fname) : nil; if (fn.length) d[@"image"] = fn;
+            uint64_t plain = addr & 0x000000ffffffffffULL;
             if (fbase) { d[@"imageBase"] = [NSString stringWithFormat:@"0x%llx", fbase];
-                if (addr >= fbase) d[@"offset"] = [NSString stringWithFormat:@"0x%llx", addr - fbase]; }
+                if (plain >= fbase) d[@"offset"] = [NSString stringWithFormat:@"0x%llx", plain - fbase]; }
             NSString *sn = sname ? rl_string(sname) : nil; if (sn.length) { d[@"symbol"] = sn; d[@"symbolAddress"] = [NSString stringWithFormat:@"0x%llx", saddr]; }
         }
     }
@@ -345,10 +348,12 @@ static uint64_t n2i_obj_for_id(NSString *oid) {
 }
 static NSString *n2i_desc(uint64_t o) {
     if (!o) return @"";
-    uint64_t s = rl_m(o, "description", 0);
+    uint64_t s = rl_m_retained(o, "description", 0);
     if (!s) return @"";
     uint64_t cs = rl_m(s, "UTF8String", 0);
-    return cs ? rl_string(cs) : @"";
+    NSString *r = cs ? rl_string(cs) : @"";
+    rl_release_later(s);
+    return r;
 }
 static NSString *n2i_clsname(uint64_t o) {
     if (!o) return @"";
@@ -365,15 +370,15 @@ static NSDictionary *n2i_view_node(uint64_t v, NSInteger depth, NSInteger maxDep
     d[@"className"] = n2i_clsname(v) ?: @"";
     d[@"description"] = n2i_desc(v) ?: @"";
     if (depth < maxDepth) {
-        uint64_t subs = rl_m(v, "subviews", 0);
+        uint64_t subs = rl_m_retained(v, "subviews", 0);
         if (subs) {
             uint64_t n = rl_m(subs, "count", 0);
             NSMutableArray *ch = [NSMutableArray array];
             for (uint64_t i = 0; i < n && *nodes < maxNodes; i++) {
-                uint64_t sv = rl_m(subs, "objectAtIndex:", 1, i);
-                NSDictionary *nd = n2i_view_node(sv, depth + 1, maxDepth, nodes, maxNodes);
-                if (nd) [ch addObject:nd];
+                uint64_t sv = rl_m_retained(subs, "objectAtIndex:", 1, i);
+                if (sv) { NSDictionary *nd = n2i_view_node(sv, depth + 1, maxDepth, nodes, maxNodes); if (nd) [ch addObject:nd]; rl_release_later(sv); }
             }
+            rl_release_later(subs);
             if (ch.count) d[@"subviews"] = ch;
         }
     }
@@ -384,24 +389,30 @@ static NSDictionary *n2i_ui_hierarchy(NSInteger maxDepth, NSInteger maxNodes, BO
     if (maxDepth <= 0 || maxDepth > 30) maxDepth = 6;
     if (maxNodes <= 0 || maxNodes > 5000) maxNodes = 500;
     NSMutableArray<NSNumber *> *winPtrs = [NSMutableArray array];
-    uint64_t app = rl_m(rl_class("UIApplication"), "sharedApplication", 0);
+    uint64_t app = rl_m_retained(rl_class("UIApplication"), "sharedApplication", 0);
     if (app) {
-        uint64_t scenes = rl_m(app, "connectedScenes", 0);
+        uint64_t scenes = rl_m_retained(app, "connectedScenes", 0);
         if (scenes) {
-            uint64_t arr = rl_m(scenes, "allObjects", 0);
+            uint64_t arr = rl_m_retained(scenes, "allObjects", 0);
             uint64_t n = arr ? rl_m(arr, "count", 0) : 0;
             for (uint64_t i = 0; i < n && i < 32; i++) {
-                uint64_t sc = rl_m(arr, "objectAtIndex:", 1, i);
-                uint64_t wins = sc ? rl_m(sc, "windows", 0) : 0;
+                uint64_t sc = rl_m_retained(arr, "objectAtIndex:", 1, i);
+                uint64_t wins = sc ? rl_m_retained(sc, "windows", 0) : 0;
                 uint64_t wn = wins ? rl_m(wins, "count", 0) : 0;
-                for (uint64_t j = 0; j < wn && j < 32; j++) [winPtrs addObject:@(rl_m(wins, "objectAtIndex:", 1, j))];
+                for (uint64_t j = 0; j < wn && j < 32; j++) { uint64_t w = rl_m_retained(wins, "objectAtIndex:", 1, j); if (w) [winPtrs addObject:@(w)]; }
+                if (wins) rl_release_later(wins);
+                if (sc) rl_release_later(sc);
             }
+            if (arr) rl_release_later(arr);
+            rl_release_later(scenes);
         }
         if (!winPtrs.count) {
-            uint64_t wins = rl_m(app, "windows", 0);
+            uint64_t wins = rl_m_retained(app, "windows", 0);
             uint64_t wn = wins ? rl_m(wins, "count", 0) : 0;
-            for (uint64_t j = 0; j < wn && j < 32; j++) [winPtrs addObject:@(rl_m(wins, "objectAtIndex:", 1, j))];
+            for (uint64_t j = 0; j < wn && j < 32; j++) { uint64_t w = rl_m_retained(wins, "objectAtIndex:", 1, j); if (w) [winPtrs addObject:@(w)]; }
+            if (wins) rl_release_later(wins);
         }
+        rl_release_later(app);
     }
     NSMutableArray *wins = [NSMutableArray array];
     NSInteger nodes = 0;
@@ -439,6 +450,31 @@ static NSDictionary *n2i_find_live_objects(NSString *cn, NSInteger limit) {
     return @{ @"count": @(out.count), @"objects": out };
 }
 
+
+// 解析 method type encoding，返回每个参数（不含 self/_cmd）的类型字符
+static NSArray<NSString *> *n2i_arg_type_chars(NSString *enc) {
+    NSMutableArray *out = [NSMutableArray array];
+    const char *p = enc.UTF8String; if (!p) return out;
+    int idx = 0;   // 0 return, 1 self, 2 sel, 3...
+    while (*p) {
+        while (*p == 'r' || *p == 'n' || *p == 'N' || *p == 'o' || *p == 'O' || *p == 'R' || *p == 'V' || *p == 'A' || *p == '!') p++;
+        char t = *p; if (!t) break;
+        // skip type
+        if (t == '@' && p[1] == '"') { p += 2; while (*p && *p != '"') p++; if (*p) p++; }
+        else if (t == '@' && p[1] == '?') { p += 2; }
+        else if (t == '{' || t == '(' || t == '[') {
+            char open = t == '{' ? '}' : (t == '(' ? ')' : ']'); int depth = 0;
+            while (*p) { if (*p == t) depth++; else if (*p == open) { depth--; if (!depth) { p++; break; } } p++; }
+        }
+        else if (t == '^') { p++; continue; }   // pointer: the following type is the pointee; treat as pointer
+        else p++;
+        while (*p >= '0' && *p <= '9') p++;
+        if (idx >= 3) [out addObject:[NSString stringWithFormat:@"%c", t]];
+        idx++;
+    }
+    return out;
+}
+
 static NSDictionary *n2i_invoke_method(NSDictionary *argsdict) {
     NSString *oid = [argsdict[@"objectId"] isKindOfClass:NSString.class] ? argsdict[@"objectId"] : nil;
     NSString *cn = [argsdict[@"className"] isKindOfClass:NSString.class] ? argsdict[@"className"] : nil;
@@ -452,31 +488,64 @@ static NSDictionary *n2i_invoke_method(NSDictionary *argsdict) {
     uint64_t selU = rl_sel(sel.UTF8String);
     uint64_t objCls = rl_c("object_getClass", 1, recv);
     uint64_t m = rl_c("class_getInstanceMethod", 2, objCls, selU);
-    NSString *ty = m ? rl_string(rl_c("method_getTypeEncoding", 1, m)) : nil;
+    if (!m) return @{ @"error": @"method not found on that receiver (className calls class methods, objectId calls instance methods)" };
+    NSString *ty = rl_string(rl_c("method_getTypeEncoding", 1, m));
     char rt = ty.length ? ty.UTF8String[0] : '?';
 
     NSMutableArray *owned = [NSMutableArray array];
+    NSArray<NSString *> *argTypes = ty.length ? n2i_arg_type_chars(ty) : @[];
     uint64_t av[6] = {0};
     for (NSUInteger i = 0; i < argArr.count; i++) {
         id a = argArr[i];
-        if ([a isKindOfClass:NSString.class]) av[i] = rl_export(a, owned);
-        else if ([a isKindOfClass:NSNumber.class]) av[i] = [a unsignedLongLongValue];
-        else if ([a isKindOfClass:NSDictionary.class]) {
+        char at = i < argTypes.count ? [argTypes[i] characterAtIndex:0] : '@';
+        if (at == '*') {   // C 字符串
+            if ([a isKindOfClass:NSString.class]) av[i] = rl_cstr([a UTF8String]);
+            else if ([a isKindOfClass:NSNumber.class]) av[i] = [a unsignedLongLongValue];
+            continue;
+        }
+        if ([a isKindOfClass:NSDictionary.class]) {
             if ([a[@"class"] isKindOfClass:NSString.class]) av[i] = rl_c("objc_getClass", 1, rl_cstr([a[@"class"] UTF8String]));
             else if ([a[@"objectId"] isKindOfClass:NSString.class]) av[i] = n2i_obj_for_id(a[@"objectId"]);
             else if ([a[@"selector"] isKindOfClass:NSString.class]) av[i] = rl_sel([a[@"selector"] UTF8String]);
+            else if ([a[@"string"] isKindOfClass:NSString.class]) av[i] = rl_export(a[@"string"], owned);
+            else if ([a[@"cstring"] isKindOfClass:NSString.class]) av[i] = rl_cstr([a[@"cstring"] UTF8String]);
+            else if ([a[@"number"] isKindOfClass:NSNumber.class]) av[i] = [a[@"number"] unsignedLongLongValue];
+            continue;
         }
+        if (at == '#') { if ([a isKindOfClass:NSString.class]) av[i] = rl_c("objc_getClass", 1, rl_cstr([a UTF8String])); continue; }
+        if (at == ':') { if ([a isKindOfClass:NSString.class]) av[i] = rl_sel([a UTF8String]); continue; }
+        if (at == '@') {
+            if ([a isKindOfClass:NSString.class]) av[i] = rl_export(a, owned);
+            else if ([a isKindOfClass:NSNumber.class]) { NSNumber *n = a; if (strcmp([n objCType], "d") == 0 || strcmp([n objCType], "f") == 0) av[i] = rl_export(@([n doubleValue]), owned); else av[i] = rl_export(@([n longLongValue]), owned); }
+            else if ([a isKindOfClass:NSNull.class]) av[i] = 0;
+            continue;
+        }
+        // 数值/其它：按整数传
+        if ([a isKindOfClass:NSNumber.class]) av[i] = [a unsignedLongLongValue];
+        else if ([a isKindOfClass:NSString.class]) av[i] = [a longLongValue];
     }
     uint64_t r = 0;
     const char *s = sel.UTF8String;
-    switch (argArr.count) {
-        case 0: r = rl_m(recv, s, 0); break;
-        case 1: r = rl_m(recv, s, 1, av[0]); break;
-        case 2: r = rl_m(recv, s, 2, av[0], av[1]); break;
-        case 3: r = rl_m(recv, s, 3, av[0], av[1], av[2]); break;
-        case 4: r = rl_m(recv, s, 4, av[0], av[1], av[2], av[3]); break;
-        case 5: r = rl_m(recv, s, 5, av[0], av[1], av[2], av[3], av[4]); break;
-        case 6: r = rl_m(recv, s, 6, av[0], av[1], av[2], av[3], av[4], av[5]); break;
+    if (rt == '@') {
+        switch (argArr.count) {
+            case 0: r = rl_m_retained(recv, s, 0); break;
+            case 1: r = rl_m_retained(recv, s, 1, av[0]); break;
+            case 2: r = rl_m_retained(recv, s, 2, av[0], av[1]); break;
+            case 3: r = rl_m_retained(recv, s, 3, av[0], av[1], av[2]); break;
+            case 4: r = rl_m_retained(recv, s, 4, av[0], av[1], av[2], av[3]); break;
+            case 5: r = rl_m_retained(recv, s, 5, av[0], av[1], av[2], av[3], av[4]); break;
+            case 6: r = rl_m_retained(recv, s, 6, av[0], av[1], av[2], av[3], av[4], av[5]); break;
+        }
+    } else {
+        switch (argArr.count) {
+            case 0: r = rl_m(recv, s, 0); break;
+            case 1: r = rl_m(recv, s, 1, av[0]); break;
+            case 2: r = rl_m(recv, s, 2, av[0], av[1]); break;
+            case 3: r = rl_m(recv, s, 3, av[0], av[1], av[2]); break;
+            case 4: r = rl_m(recv, s, 4, av[0], av[1], av[2], av[3]); break;
+            case 5: r = rl_m(recv, s, 5, av[0], av[1], av[2], av[3], av[4]); break;
+            case 6: r = rl_m(recv, s, 6, av[0], av[1], av[2], av[3], av[4], av[5]); break;
+        }
     }
     NSMutableDictionary *res = [NSMutableDictionary dictionary];
     res[@"returnType"] = ty ?: @"";
@@ -507,6 +576,16 @@ typedef struct {
 } n2i_hook_t;
 static n2i_hook_t g_hk[32];
 
+
+// generic hook 的 frame 参数是本地值（对象是 RLProxy），转成本地可读对象
+static id n2i_localize_obj(id v) {
+    if (!v) return nil;
+    RLProxy *p = rl_as_proxy(v);
+    if (!p) return v;
+    int keep = 0; id local = rl_import(p.remote, 0, keep);
+    return local ?: v;
+}
+
 static void n2i_hk_cb(void *ctx, const char *types, int token, uint8_t *frame, uint8_t *ret) {
     int idx = (int)(intptr_t)ctx; if (idx < 0 || idx >= 32) { rl_hook_orig(token, frame, ret); return; }
     n2i_hook_t *h = &g_hk[idx]; if (!h->used) { rl_hook_orig(token, frame, ret); return; }
@@ -515,7 +594,7 @@ static void n2i_hk_cb(void *ctx, const char *types, int token, uint8_t *frame, u
         if (h->nev < 64) { struct { double t; long long a0, a1, a2, a3; } *e = &h->ev[h->nev++];
             e->t = CFAbsoluteTimeGetCurrent(); e->a0 = (long long)RL_X(frame, 2); e->a1 = (long long)RL_X(frame, 3); e->a2 = (long long)RL_X(frame, 4); e->a3 = (long long)RL_X(frame, 5);
             // first argument that is an object: its description (best effort)
-            if (types && types[2] == '@' && RL_X(frame, 2)) { uint64_t s = rl_m(RL_X(frame, 2), "description", 0); if (s) { uint64_t cs = rl_m(s, "UTF8String", 0); if (cs) { NSString *str = rl_string(cs); if (str.length) snprintf(h->lastReceiver, sizeof h->lastReceiver, "%s", str.UTF8String); } } }
+            if (types && types[2] == '@' && RL_X(frame, 2)) { id ao = (__bridge id)(void *)RL_X(frame, 2); NSString *ds = nil; @try { ds = [ao description]; } @catch (id e) { } if (ds.length) snprintf(h->lastReceiver, sizeof h->lastReceiver, "%s", ds.UTF8String); }
         }
         rl_hook_orig(token, frame, ret);
         return;
@@ -546,6 +625,9 @@ static NSDictionary *n2i_start_hook_trace(NSDictionary *args, int isTrace) {
     if (!h) return @{ @"error": @"too many hooks (32)" };
     strlcpy(h->cls, cn.UTF8String, sizeof h->cls); strlcpy(h->sel, sn.UTF8String, sizeof h->sel);
     h->isTrace = isTrace;
+    // kind: instance / class / auto（先当实例方法，失败再试类方法的元类）
+    NSString *kindArg = [args[@"kind"] isKindOfClass:NSString.class] ? args[@"kind"] : @"auto";
+    if ([kindArg isEqualToString:@"class"]) cls = rl_object_getClass((id)cls);
     if (isTrace) h->mode = 2;
     else {
         NSString *mode = [args[@"mode"] isKindOfClass:NSString.class] ? args[@"mode"] : @"noop";
@@ -555,6 +637,10 @@ static NSDictionary *n2i_start_hook_trace(NSDictionary *args, int isTrace) {
         else if ([rv isKindOfClass:NSString.class]) { h->cdbl = [rv doubleValue]; h->cint = [rv longLongValue]; }
     }
     int token = rl_hook_generic(cls, sel, (rl_generic_hook_t)n2i_hk_cb, (void *)(intptr_t)idx);
+    if (token < 0 && [kindArg isEqualToString:@"auto"]) {
+        Class metaCls = rl_object_getClass((id)rl_getClass(cn.UTF8String));
+        if (metaCls) token = rl_hook_generic(metaCls, sel, (rl_generic_hook_t)n2i_hk_cb, (void *)(intptr_t)idx);
+    }
     if (token < 0) { h->used = 0; return @{ @"error": @"hook failed (method not found or hook engine unavailable)" }; }
     h->token = token;
     // return type
@@ -624,21 +710,46 @@ static void n2i_net_cb(void *ctx, const char *types, int token, uint8_t *frame, 
     g_net_inhook = 1;
     @try {
         int kind = (int)(intptr_t)ctx;      // 0 = request object, 1 = url object
-        uint64_t arg = RL_X(frame, 2);
-        uint64_t req = 0; NSString *urlStr = nil;
-        if (kind == 0) { req = arg; if (req) { uint64_t u = rl_m(req, "URL", 0); NSString *s = u ? n2i_remote_nsstring(rl_m(u, "absoluteString", 0)) : nil; urlStr = s; } }
-        else if (arg) { urlStr = n2i_remote_nsstring(rl_m(arg, "absoluteString", 0)); }
+        id arg = (__bridge id)(void *)RL_X(frame, 2);     // 本地值（对象可能是 RLProxy）
         NSMutableDictionary *rec = [NSMutableDictionary dictionary];
         rec[@"id"] = @(g_net_recs.count + 1);
         rec[@"time"] = @(CFAbsoluteTimeGetCurrent());
-        rec[@"url"] = urlStr ?: @"";
-        if (req) {
-            NSString *m = n2i_remote_nsstring(rl_m(req, "HTTPMethod", 0)); rec[@"method"] = m ?: @"";
-            if (g_net_headers) { uint64_t h = rl_m(req, "allHTTPHeaderFields", 0); id hd = h ? rl_import(h, 0, 0) : nil; if ([hd isKindOfClass:NSDictionary.class]) rec[@"headers"] = hd; }
-            if (g_net_bodies) { uint64_t b = rl_m(req, "HTTPBody", 0); if (b) { uint64_t n = rl_m(b, "length", 0); rec[@"bodyLength"] = @(n);
-                if (n > 0 && n <= (uint64_t)g_net_bodylimit) { id bd = rl_import(b, 0, 0); if ([bd isKindOfClass:NSData.class]) rec[@"bodyBase64"] = [(NSData *)bd base64EncodedStringWithOptions:0]; } } }
+        if (kind == 0 && arg) {
+            id req = n2i_localize_obj(arg);
+            @try {
+                id u = [req valueForKey:@"URL"];       // 或 [req URL]
+                NSString *us = [u isKindOfClass:NSString.class] ? u : ([u respondsToSelector:@selector(absoluteString)] ? [u absoluteString] : nil);
+                rec[@"url"] = us ?: @"";
+                id m = [req respondsToSelector:@selector(HTTPMethod)] ? [req HTTPMethod] : nil;
+                rec[@"method"] = [m isKindOfClass:NSString.class] ? m : @"";
+                if (g_net_headers && [req respondsToSelector:@selector(allHTTPHeaderFields)]) {
+                    id h = [req allHTTPHeaderFields];
+                    id hl = n2i_localize_obj(h);
+                    if ([hl isKindOfClass:NSDictionary.class]) rec[@"headers"] = n2i_json_safe(hl);
+                }
+                if (g_net_bodies && [req respondsToSelector:@selector(HTTPBody)]) {
+                    id b = [req HTTPBody];
+                    id bl = n2i_localize_obj(b);
+                    if ([bl isKindOfClass:NSData.class]) {
+                        rec[@"bodyLength"] = @([(NSData *)bl length]);
+                        if ([(NSData *)bl length] > 0 && (NSInteger)[(NSData *)bl length] <= g_net_bodylimit) rec[@"bodyBase64"] = [(NSData *)bl base64EncodedStringWithOptions:0];
+                    }
+                }
+            } @catch (id e) { }
+        } else if (kind == 1 && arg) {
+            id u = n2i_localize_obj(arg);
+            NSString *us = nil;
+            @try { us = [u respondsToSelector:@selector(absoluteString)] ? [u absoluteString] : nil; } @catch (id e) { }
+            if ([us isKindOfClass:NSString.class]) rec[@"url"] = us; else rec[@"url"] = @"";
         }
-        n2i_net_record(rec);
+        if (rec[@"url"]) {
+            @synchronized ([NSObject class]) {
+                if (!g_net_recs) g_net_recs = [NSMutableArray array];
+                if (g_net_recs.count >= (NSUInteger)g_net_max) [g_net_recs removeObjectAtIndex:0];
+                rec[@"id"] = @(g_net_recs.count ? ([g_net_recs.lastObject[@"id"] integerValue] + 1) : 1);
+                [g_net_recs addObject:rec];
+            }
+        }
     } @catch (id e) { }
     g_net_inhook = 0;
     rl_hook_orig(token, frame, ret);
@@ -666,9 +777,10 @@ static id n2i_json_safe(id v) {
 static uint64_t n2i_send_owned(NSString *str, NSMutableArray *owned) { return str.length ? rl_export(str, owned) : 0; }
 
 static NSDictionary *n2i_user_defaults(NSString *query) {
-    uint64_t ud = rl_m(rl_class("NSUserDefaults"), "standardUserDefaults", 0);
-    uint64_t dict = ud ? rl_m(ud, "dictionaryRepresentation", 0) : 0;
+    uint64_t ud = rl_m_retained(rl_class("NSUserDefaults"), "standardUserDefaults", 0);
+    uint64_t dict = ud ? rl_m_retained(ud, "dictionaryRepresentation", 0) : 0;
     id local = dict ? rl_import(dict, 0, 0) : nil;
+    if (dict) rl_release_later(dict); if (ud) rl_release_later(ud);
     if (![local isKindOfClass:NSDictionary.class]) return @{ @"error": @"could not read SpringBoard defaults" };
     NSString *q = query.length ? [query lowercaseString] : nil;
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
@@ -683,23 +795,25 @@ static NSDictionary *n2i_user_defaults(NSString *query) {
 
 static NSDictionary *n2i_app_paths(void) {
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
-    uint64_t b = rl_m(rl_class("NSBundle"), "mainBundle", 0);
+    uint64_t b = rl_m_retained(rl_class("NSBundle"), "mainBundle", 0);
     if (b) {
         const char *keys[] = { "bundlePath", "resourcePath", "executablePath", "bundleIdentifier", NULL };
-        for (int i = 0; keys[i]; i++) { NSString *s = n2i_remote_nsstring(rl_m(b, keys[i], 0)); if (s.length) d[@(keys[i])] = s; }
+        for (int i = 0; keys[i]; i++) { uint64_t so = rl_m_retained(b, keys[i], 0); NSString *s = so ? n2i_remote_nsstring(so) : nil; if (so) rl_release_later(so); if (s.length) d[@(keys[i])] = s; }
+        rl_release_later(b);
     }
     uint64_t home = rl_c("NSHomeDirectory", 0); if (home) { NSString *s = rl_string(home); if (s.length) d[@"home"] = s; }
     uint64_t tmp = rl_c("NSTemporaryDirectory", 0); if (tmp) { NSString *s = rl_string(tmp); if (s.length) d[@"tmp"] = s; }
     return d;
 }
 
+static NSData *n2i_any_file_data(NSString *path);
 static NSDictionary *n2i_list_files(NSString *path, NSInteger limit) {
     if (!path.length) return @{ @"error": @"missing path" };
     if (limit <= 0 || limit > 5000) limit = 500;
     NSMutableArray *owned = [NSMutableArray array];
-    uint64_t fm = rl_m(rl_class("NSFileManager"), "defaultManager", 0);
-    uint64_t arr = fm ? rl_m(fm, "contentsOfDirectoryAtPath:error:", 2, n2i_send_owned(path, owned), 0) : 0;
-    id local = arr ? rl_import(arr, 0, 0) : nil; rl_release_owned(owned);
+    uint64_t fm = rl_m_retained(rl_class("NSFileManager"), "defaultManager", 0);
+    uint64_t arr = fm ? rl_m_retained(fm, "contentsOfDirectoryAtPath:error:", 2, n2i_send_owned(path, owned), 0) : 0;
+    id local = arr ? rl_import(arr, 0, 0) : nil; if (arr) rl_release_later(arr); if (fm) rl_release_later(fm); rl_release_owned(owned);
     if (![local isKindOfClass:NSArray.class]) return @{ @"error": @"cannot list directory" };
     NSMutableArray *out = [NSMutableArray array];
     for (id n in (NSArray *)local) { [out addObject:[n description]]; if ((NSInteger)out.count >= limit) break; }
@@ -708,11 +822,7 @@ static NSDictionary *n2i_list_files(NSString *path, NSInteger limit) {
 
 static NSDictionary *n2i_read_file(NSString *path, NSInteger maxBytes) {
     if (!path.length) return @{ @"error": @"missing path" };
-    NSMutableArray *owned = [NSMutableArray array];
-    uint64_t fm = rl_m(rl_class("NSFileManager"), "defaultManager", 0);
-    uint64_t data = fm ? rl_m(fm, "contentsAtPath:", 1, n2i_send_owned(path, owned)) : 0;
-    id local = data ? rl_import(data, 0, 0) : nil; rl_release_owned(owned);
-    if (![local isKindOfClass:NSData.class]) local = [NSData dataWithContentsOfFile:path];
+    id local = n2i_any_file_data(path);
     if (![local isKindOfClass:NSData.class]) return @{ @"error": @"cannot read file" };
     NSData *d = local; NSInteger total = (NSInteger)d.length;
     if (maxBytes > 0 && d.length > (NSUInteger)maxBytes) d = [d subdataWithRange:NSMakeRange(0, (NSUInteger)maxBytes)];
@@ -728,9 +838,9 @@ static NSDictionary *n2i_read_plist(NSString *path) {
     if (!path.length) return @{ @"error": @"missing path" };
     NSMutableArray *owned = [NSMutableArray array];
     uint64_t ps = n2i_send_owned(path, owned);
-    uint64_t obj = rl_m(rl_class("NSDictionary"), "dictionaryWithContentsOfFile:", 1, ps);
-    if (!obj) obj = rl_m(rl_class("NSArray"), "arrayWithContentsOfFile:", 1, ps);
-    id local = obj ? rl_import(obj, 0, 0) : nil; rl_release_owned(owned);
+    uint64_t obj = rl_m_retained(rl_class("NSDictionary"), "dictionaryWithContentsOfFile:", 1, ps);
+    if (!obj) obj = rl_m_retained(rl_class("NSArray"), "arrayWithContentsOfFile:", 1, ps);
+    id local = obj ? rl_import(obj, 0, 0) : nil; if (obj) rl_release_later(obj); rl_release_owned(owned);
     if (!local) { local = [NSDictionary dictionaryWithContentsOfFile:path] ?: [NSArray arrayWithContentsOfFile:path]; }
     if (!local) return @{ @"error": @"cannot read plist" };
     return @{ @"path": path, @"value": n2i_json_safe(local) };
@@ -739,24 +849,52 @@ static NSDictionary *n2i_read_plist(NSString *path) {
 // ---------------- sqlite (本地 sqlite3，数据可用 SpringBoard 读出后内存反序列化) ----------------
 static NSData *n2i_any_file_data(NSString *path) {
     NSMutableArray *owned = [NSMutableArray array];
-    uint64_t fm = rl_m(rl_class("NSFileManager"), "defaultManager", 0);
-    uint64_t d = fm ? rl_m(fm, "contentsAtPath:", 1, n2i_send_owned(path, owned)) : 0;
-    id w = nil; if (d) w = rl_import(d, 0, 0); rl_release_owned(owned);
-    if ([w isKindOfClass:NSData.class]) return w;
-    return [NSData dataWithContentsOfFile:path];
+    uint64_t fm = rl_m_retained(rl_class("NSFileManager"), "defaultManager", 0);
+    uint64_t d = fm ? rl_m_retained(fm, "contentsAtPath:", 1, n2i_send_owned(path, owned)) : 0;
+    rl_release_owned(owned);
+    NSData *result = nil;
+    if (d) {
+        uint64_t n = rl_m(d, "length", 0);
+        if (n == 0) result = [NSData data];
+        else if (n <= 0x40000) { id w = rl_import(d, 0, 0); if ([w isKindOfClass:NSData.class] && !rl_as_proxy(w)) result = w; }
+        else {
+            // 大文件：分块 subdataWithRange:（NSRange 走 x2/x3 两个寄存器）
+            NSMutableData *out = [NSMutableData dataWithCapacity:(NSUInteger)n];
+            uint64_t off = 0; BOOL ok = YES;
+            while (off < n) {
+                uint64_t len = n - off; if (len > 0x30000) len = 0x30000;
+                uint64_t sub = rl_m_retained(d, "subdataWithRange:", 2, off, len);
+                id c = sub ? rl_import(sub, 0, 0) : nil;
+                if (sub) rl_release_later(sub);
+                if (![c isKindOfClass:NSData.class] || rl_as_proxy(c) || [(NSData *)c length] != len) { ok = NO; break; }
+                [out appendData:c]; off += len;
+            }
+            if (ok && out.length == n) result = out;
+        }
+        rl_release_later(d);
+    }
+    if (fm) rl_release_later(fm);
+    if (!result) result = [NSData dataWithContentsOfFile:path];
+    return result;
 }
 
-static sqlite3 *n2i_sqlite_open_path(NSString *path, NSData **keep) {
+// 先把数据（可能由 SpringBoard 读出）落盘到本 App 的临时文件，再用只读方式打开，避免 sqlite3_deserialize 在设备库上崩溃
+static sqlite3 *n2i_sqlite_open_path(NSString *path, NSString **tmpOut) {
     if (!path.length) return NULL;
-    NSData *d = n2i_any_file_data(path); if (!d) return NULL;
+    NSData *d = n2i_any_file_data(path); if (!d.length) { NSLog(@"[N2I] sqlite: no data for %@", path); return NULL; }
+    NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"n2i-%@.sqlite", NSUUID.UUID.UUIDString]];
+    if (![d writeToFile:tmp atomically:YES]) { NSLog(@"[N2I] sqlite: write failed %@", tmp); return NULL; }
     sqlite3 *db = NULL;
-    if (sqlite3_open(":memory:", &db) != SQLITE_OK) { if (db) sqlite3_close(db); return NULL; }
-    sqlite3_deserialize(db, "main", (void *)d.bytes, (sqlite3_int64)d.length, (sqlite3_int64)d.length, SQLITE_DESERIALIZE_READONLY);
-    *keep = d; return db;
+    int rc = sqlite3_open_v2(tmp.UTF8String, &db, SQLITE_OPEN_READONLY, NULL);
+    if (rc != SQLITE_OK) { NSLog(@"[N2I] sqlite: open rc=%d msg=%s path=%@ len=%lu", rc, db ? sqlite3_errmsg(db) : "?", tmp, (unsigned long)d.length); if (db) sqlite3_close(db); [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil]; return NULL; }
+    NSLog(@"[N2I] sqlite: opened %@ (%lu bytes) -> %@", path, (unsigned long)d.length, tmp);
+    if (tmpOut) *tmpOut = tmp;
+    return db;
 }
+static void n2i_sqlite_close(sqlite3 *db, NSString *tmp) { if (db) sqlite3_close(db); if (tmp) [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil]; }
 
 static NSDictionary *n2i_sqlite_schema(NSString *path) {
-    NSData *keep = nil; sqlite3 *db = n2i_sqlite_open_path(path, &keep);
+    NSString *tmp = nil; sqlite3 *db = n2i_sqlite_open_path(path, &tmp);
     if (!db) return @{ @"error": @"cannot open sqlite file" };
     NSMutableArray *items = [NSMutableArray array];
     sqlite3_stmt *st = NULL;
@@ -769,7 +907,7 @@ static NSDictionary *n2i_sqlite_schema(NSString *path) {
         }
         sqlite3_finalize(st);
     }
-    sqlite3_close(db);
+    n2i_sqlite_close(db, tmp);
     return @{ @"path": path, @"count": @(items.count), @"schema": items };
 }
 
@@ -778,7 +916,7 @@ static NSDictionary *n2i_sqlite_query(NSString *path, NSString *sql, NSInteger l
     NSString *up = [[sql stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] uppercaseString];
     if (!([up hasPrefix:@"SELECT"] || [up hasPrefix:@"WITH"] || [up hasPrefix:@"PRAGMA"] || [up hasPrefix:@"EXPLAIN"])) return @{ @"error": @"only read-only statements (SELECT/WITH/PRAGMA/EXPLAIN) are allowed" };
     if (limit <= 0 || limit > 2000) limit = 200;
-    NSData *keep = nil; sqlite3 *db = n2i_sqlite_open_path(path, &keep);
+    NSString *tmp = nil; sqlite3 *db = n2i_sqlite_open_path(path, &tmp);
     if (!db) return @{ @"error": @"cannot open sqlite file" };
     NSMutableArray *rows = [NSMutableArray array]; NSMutableArray *cols = [NSMutableArray array];
     sqlite3_stmt *st = NULL;
@@ -794,8 +932,8 @@ static NSDictionary *n2i_sqlite_query(NSString *path, NSString *sql, NSInteger l
             [rows addObject:row];
         }
         sqlite3_finalize(st);
-    } else { NSString *e = @(sqlite3_errmsg(db)); sqlite3_close(db); return @{ @"error": e ?: @"sql error" }; }
-    sqlite3_close(db);
+    } else { NSString *e = @(sqlite3_errmsg(db)); n2i_sqlite_close(db, tmp); return @{ @"error": e ?: @"sql error" }; }
+    n2i_sqlite_close(db, tmp);
     return @{ @"columns": cols, @"rowCount": @(rows.count), @"rows": rows };
 }
 
@@ -812,14 +950,14 @@ static NSDictionary *n2i_visible_table_rows(NSInteger limit) {
         d[@"objectId"] = k; d[@"className"] = cn; d[@"description"] = n2i_desc(p);
         uint64_t secs = rl_m(p, "numberOfSections", 0);
         d[@"sections"] = @(secs);
-        uint64_t vis = rl_m(p, "indexPathsForVisibleRows", 0);
+        uint64_t vis = rl_m_retained(p, "indexPathsForVisibleRows", 0);
         NSMutableArray *visRows = [NSMutableArray array];
         if (vis) { uint64_t n = rl_m(vis, "count", 0);
-            for (uint64_t i = 0; i < n && i < 64; i++) { uint64_t ip = rl_m(vis, "objectAtIndex:", 1, i); NSString *s = n2i_desc(ip); if (s.length) [visRows addObject:s]; } }
+            for (uint64_t i = 0; i < n && i < 64; i++) { uint64_t ip = rl_m_retained(vis, "objectAtIndex:", 1, i); if (ip) { NSString *s = n2i_desc(ip); if (s.length) [visRows addObject:s]; rl_release_later(ip); } } rl_release_later(vis); }
         d[@"visibleRows"] = visRows;
-        uint64_t dl = rl_m(p, "delegate", 0), ds = rl_m(p, "dataSource", 0);
-        if (dl) { d[@"delegate"] = n2i_clsname(dl) ?: @""; }
-        if (ds) { d[@"dataSource"] = n2i_clsname(ds) ?: @""; }
+        uint64_t dl = rl_m_retained(p, "delegate", 0), ds = rl_m_retained(p, "dataSource", 0);
+        if (dl) { d[@"delegate"] = n2i_clsname(dl) ?: @""; rl_release_later(dl); }
+        if (ds) { d[@"dataSource"] = n2i_clsname(ds) ?: @""; rl_release_later(ds); }
         [out addObject:d];
         if ((NSInteger)out.count >= limit) break;
     }
@@ -830,11 +968,12 @@ static NSDictionary *n2i_visible_table_rows(NSInteger limit) {
 static NSDictionary *n2i_select_table_row(NSString *oid, NSInteger section, NSInteger row) {
     uint64_t tv = oid.length ? n2i_obj_for_id(oid) : 0;
     if (!tv) return @{ @"error": @"tableViewObjectId not found" };
-    uint64_t ip = rl_m(rl_class("NSIndexPath"), "indexPathForRow:inSection:", 2, (uint64_t)row, (uint64_t)section);
+    uint64_t ip = rl_m_retained(rl_class("NSIndexPath"), "indexPathForRow:inSection:", 2, (uint64_t)row, (uint64_t)section);
     if (!ip) return @{ @"error": @"could not make NSIndexPath" };
     rl_m(tv, "selectRowAtIndexPath:animated:scrollPosition:", 3, ip, 1ull, 0ull);
-    uint64_t dl = rl_m(tv, "delegate", 0);
+    uint64_t dl = rl_m_retained(tv, "delegate", 0);
     if (dl) rl_m(dl, "tableView:didSelectRowAtIndexPath:", 2, tv, ip);
+    if (dl) rl_release_later(dl); rl_release_later(ip);
     return @{ @"ok": @YES, @"tableViewObjectId": oid, @"section": @(section), @"row": @(row) };
 }
 

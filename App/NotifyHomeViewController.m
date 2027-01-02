@@ -18,6 +18,8 @@ extern bool notif_to_island_is_running(void);
 extern double g_inj_latest;
 extern int g_inj_ready;
 extern int g_inj_livecontainer;
+extern int N2IRuntimeServerStart(unsigned short port);
+extern NSString *N2IRuntimeServerLocalIP(void);
 extern bool n2i_is_jinsb_running(void);
 #import "KeepRunning.h"
 extern int g_inj_need_respring;
@@ -272,6 +274,7 @@ static NSString *n2i_respring_html(void) {
 @property (nonatomic) BOOL busy;
 @property (nonatomic) BOOL connectionReminderPending;
 @property (nonatomic) BOOL lcAlertShown;
+@property (nonatomic) BOOL autoStarted;
 @property (nonatomic) NSUInteger requestID;
 - (void)n2i_presentRespring;
 @end
@@ -298,6 +301,10 @@ static NSString *n2i_respring_html(void) {
     [super viewDidAppear:animated];
     keep_still_here();
     if (N2IInLiveContainer() && !self.lcAlertShown) { self.lcAlertShown = YES; [self n2i_showLiveContainerAlert]; }
+    if ([NSProcessInfo.processInfo.arguments containsObject:@"n2iauto"] && !self.autoStarted && !g_rl_ready) {
+        self.autoStarted = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (!g_rl_ready) [self startTapped]; });
+    }
 }
 
 - (void)n2i_showLiveContainerAlert {
@@ -607,7 +614,7 @@ static NSString *n2i_respring_html(void) {
     [self setStatus:@"CONNECTING" active:NO busy:YES];
     app_log("[APP] 开启过程中请不要将 APP 切换到后台，如果遇到设备注销或重启，请多试几次");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        g_inj_latest = CFAbsoluteTimeGetCurrent() + 16.0;
+        g_inj_latest = CFAbsoluteTimeGetCurrent() + 180.0;   // 手动 START 给足时间（上次注入后 SB 会多一个线程，等待可到 ~60s）
         int result = kernel_run(notify_bootstrap_hook);
         g_inj_latest = 0;
         BOOL ready = result == 0 && g_inj_ready && rl_start() == 0;
@@ -631,6 +638,11 @@ static NSString *n2i_respring_html(void) {
             }
             start_notif_to_island();
             keep_injected();
+            if ([NSProcessInfo.processInfo.arguments containsObject:@"n2irb"]) {
+                int r = N2IRuntimeServerStart(8765);
+                app_log(r == 0 ? "[APP] n2irb: runtime browser started on 8765" : "[APP] n2irb: runtime browser failed");
+                if (r == 0) { NSString *ip = N2IRuntimeServerLocalIP(); if (ip.length) app_log([NSString stringWithFormat:@"[APP] runtime browser: http://%@:8765/", ip].UTF8String); }
+            }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ keep_settled(); });
             if (n2i_is_jinsb_running()) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
