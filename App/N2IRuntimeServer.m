@@ -8,6 +8,11 @@
 #import <unistd.h>
 #import <ifaddrs.h>
 #import "Bridge.h"
+#import <sqlite3.h>
+extern void rl_hook_orig(int token, uint8_t *frame, uint8_t *ret);
+typedef void (*rl_generic_hook_t)(void *ctx, const char *types, int token, uint8_t *frame, uint8_t *ret);
+extern int rl_hook_generic(Class cls, SEL sel, rl_generic_hook_t fn, void *ctx);
+extern int rl_parked(void);
 
 static int g_n2i_srv_fd = -1;
 static dispatch_source_t g_n2i_srv_src;
@@ -488,6 +493,351 @@ static NSDictionary *n2i_invoke_method(NSDictionary *argsdict) {
     return res;
 }
 
+
+// ---------------- method hooks & traces ----------------
+typedef struct {
+    int used, token, mode, isTrace;      // mode: 0 noop, 1 return_constant, 2 call_original
+    char cls[128], sel[256];
+    char retType;
+    long long calls;
+    long long cint; double cdbl;
+    char lastReceiver[256];
+    // trace events
+    int nev; struct { double t; long long a0, a1, a2, a3; } ev[64];
+} n2i_hook_t;
+static n2i_hook_t g_hk[32];
+
+static void n2i_hk_cb(void *ctx, const char *types, int token, uint8_t *frame, uint8_t *ret) {
+    int idx = (int)(intptr_t)ctx; if (idx < 0 || idx >= 32) { rl_hook_orig(token, frame, ret); return; }
+    n2i_hook_t *h = &g_hk[idx]; if (!h->used) { rl_hook_orig(token, frame, ret); return; }
+    h->calls++;
+    if (h->isTrace) {
+        if (h->nev < 64) { struct { double t; long long a0, a1, a2, a3; } *e = &h->ev[h->nev++];
+            e->t = CFAbsoluteTimeGetCurrent(); e->a0 = (long long)RL_X(frame, 2); e->a1 = (long long)RL_X(frame, 3); e->a2 = (long long)RL_X(frame, 4); e->a3 = (long long)RL_X(frame, 5);
+            // first argument that is an object: its description (best effort)
+            if (types && types[2] == '@' && RL_X(frame, 2)) { uint64_t s = rl_m(RL_X(frame, 2), "description", 0); if (s) { uint64_t cs = rl_m(s, "UTF8String", 0); if (cs) { NSString *str = rl_string(cs); if (str.length) snprintf(h->lastReceiver, sizeof h->lastReceiver, "%s", str.UTF8String); } } }
+        }
+        rl_hook_orig(token, frame, ret);
+        return;
+    }
+    if (h->mode == 0) { memset(ret, 0, RL_FRAME); return; }      // noop
+    if (h->mode == 1) {                                          // return constant
+        memset(ret, 0, RL_FRAME);
+        if (h->retType == '@' || h->retType == 'v') return;
+        if (h->retType == 'd' || h->retType == 'f') { memcpy(ret + 0x50, &h->cdbl, 8); return; }
+        RL_X(ret, 0) = (uint64_t)h->cint; return;
+    }
+    rl_hook_orig(token, frame, ret);
+}
+
+static n2i_hook_t *n2i_hook_slot(int *outIdx) {
+    for (int i = 0; i < 32; i++) if (!g_hk[i].used) { memset(&g_hk[i], 0, sizeof g_hk[i]); g_hk[i].used = 1; *outIdx = i; return &g_hk[i]; }
+    return NULL;
+}
+
+static NSDictionary *n2i_start_hook_trace(NSDictionary *args, int isTrace) {
+    NSString *cn = [args[@"className"] isKindOfClass:NSString.class] ? args[@"className"] : @"";
+    NSString *sn = [args[@"selector"] isKindOfClass:NSString.class] ? args[@"selector"] : @"";
+    if (!cn.length || !sn.length) return @{ @"error": @"className and selector are required" };
+    Class cls = rl_getClass(cn.UTF8String);
+    if (!cls) return @{ @"error": @"class not found in SpringBoard" };
+    SEL sel = NSSelectorFromString(sn);
+    int idx = -1; n2i_hook_t *h = n2i_hook_slot(&idx);
+    if (!h) return @{ @"error": @"too many hooks (32)" };
+    strlcpy(h->cls, cn.UTF8String, sizeof h->cls); strlcpy(h->sel, sn.UTF8String, sizeof h->sel);
+    h->isTrace = isTrace;
+    if (isTrace) h->mode = 2;
+    else {
+        NSString *mode = [args[@"mode"] isKindOfClass:NSString.class] ? args[@"mode"] : @"noop";
+        h->mode = [mode isEqualToString:@"noop"] ? 0 : [mode hasPrefix:@"return"] ? 1 : 2;
+        id rv = args[@"returnValue"];
+        if ([rv isKindOfClass:NSNumber.class]) { h->cint = [rv longLongValue]; h->cdbl = [rv doubleValue]; }
+        else if ([rv isKindOfClass:NSString.class]) { h->cdbl = [rv doubleValue]; h->cint = [rv longLongValue]; }
+    }
+    int token = rl_hook_generic(cls, sel, (rl_generic_hook_t)n2i_hk_cb, (void *)(intptr_t)idx);
+    if (token < 0) { h->used = 0; return @{ @"error": @"hook failed (method not found or hook engine unavailable)" }; }
+    h->token = token;
+    // return type
+    uint64_t rcls = rl_c("objc_getClass", 1, rl_cstr(cn.UTF8String));
+    uint64_t m = rl_c("class_getInstanceMethod", 2, rcls, rl_sel(sn.UTF8String));
+    NSString *ty = m ? rl_string(rl_c("method_getTypeEncoding", 1, m)) : @"";
+    h->retType = ty.length ? [ty characterAtIndex:0] : 'v';
+    return @{ @"hookId": [NSString stringWithFormat:@"h%d", idx], @"className": cn, @"selector": sn, @"mode": isTrace ? @"trace" : (h->mode == 0 ? @"noop" : h->mode == 1 ? @"return_constant" : @"call_original"), @"returnType": ty ?: @"" };
+}
+
+static NSDictionary *n2i_hook_by_id(NSString *hid, int *idxOut) {
+    if (!hid.length) return nil;
+    int idx = atoi(hid.UTF8String + (([hid characterAtIndex:0] == 'h' || [hid characterAtIndex:0] == 't') ? 1 : 0));
+    if (idx < 0 || idx >= 32 || !g_hk[idx].used) return nil;
+    if (idxOut) *idxOut = idx; return @{ @"hookId": hid };
+}
+
+static NSDictionary *n2i_hook_list(NSDictionary *args) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (int i = 0; i < 32; i++) if (g_hk[i].used) {
+        NSMutableDictionary *d = [NSMutableDictionary dictionary];
+        d[@"hookId"] = [NSString stringWithFormat:@"h%d", i]; d[@"className"] = @(g_hk[i].cls); d[@"selector"] = @(g_hk[i].sel);
+        d[@"mode"] = g_hk[i].isTrace ? @"trace" : (g_hk[i].mode == 0 ? @"noop" : g_hk[i].mode == 1 ? @"return_constant" : @"call_original");
+        d[@"calls"] = @(g_hk[i].calls);
+        if (g_hk[i].isTrace) { d[@"events"] = @(g_hk[i].nev); if (g_hk[i].lastReceiver[0]) d[@"lastArgDescription"] = @(g_hk[i].lastReceiver); }
+        [out addObject:d];
+    }
+    return @{ @"count": @(out.count), @"hooks": out };
+}
+
+static NSDictionary *n2i_stop_hook(NSString *hid) {
+    int idx = -1; if (!n2i_hook_by_id(hid, &idx)) return @{ @"error": @"hook not found" };
+    if (g_hk[idx].isTrace) g_hk[idx].isTrace = 0;
+    // 还原：改成 call_original（引擎不再摘链，等价于停用）
+    g_hk[idx].mode = 2; return @{ @"ok": @YES, @"hookId": hid, @"note": @"hook is now pass-through (original runs)" };
+}
+
+static NSDictionary *n2i_trace_get(NSString *hid) {
+    int idx = -1; if (!n2i_hook_by_id(hid, &idx)) return @{ @"error": @"trace not found" };
+    n2i_hook_t *h = &g_hk[idx];
+    NSMutableArray *ev = [NSMutableArray array];
+    for (int i = 0; i < h->nev; i++) [ev addObject:@{ @"t": @(h->ev[i].t), @"a0": [NSString stringWithFormat:@"0x%llx", (unsigned long long)h->ev[i].a0], @"a1": [NSString stringWithFormat:@"0x%llx", (unsigned long long)h->ev[i].a1], @"a2": [NSString stringWithFormat:@"0x%llx", (unsigned long long)h->ev[i].a2], @"a3": [NSString stringWithFormat:@"0x%llx", (unsigned long long)h->ev[i].a3] }];
+    return @{ @"traceId": hid, @"className": @(h->cls), @"selector": @(h->sel), @"calls": @(h->calls), @"events": ev, @"lastArgDescription": @(h->lastReceiver) };
+}
+
+// ---------------- network recording ----------------
+static int g_net_on, g_net_bodies, g_net_headers, g_net_max = 200, g_net_bodylimit = 4096;
+static NSMutableArray<NSDictionary *> *g_net_recs;
+static NSObject *g_net_lock;
+static int g_net_hooked, g_net_inhook;
+static NSLock *netlock(void) { static dispatch_once_t once; dispatch_once(&once, ^{ g_net_lock = [NSObject new]; }); return (NSLock *)g_net_lock; }
+
+static NSString *n2i_remote_nsstring(uint64_t obj) {
+    if (!obj) return nil;
+    uint64_t cs = rl_m(obj, "UTF8String", 0);
+    return cs ? rl_string(cs) : nil;
+}
+
+static void n2i_net_record(NSDictionary *rec) {
+    @synchronized ([NSObject class]) { if (!g_net_recs) g_net_recs = [NSMutableArray array];
+        if (g_net_recs.count >= (NSUInteger)g_net_max) [g_net_recs removeObjectAtIndex:0];
+        [g_net_recs addObject:rec]; }
+}
+
+static void n2i_net_cb(void *ctx, const char *types, int token, uint8_t *frame, uint8_t *ret) {
+    if (!g_net_on || g_net_inhook) { rl_hook_orig(token, frame, ret); return; }
+    g_net_inhook = 1;
+    @try {
+        int kind = (int)(intptr_t)ctx;      // 0 = request object, 1 = url object
+        uint64_t arg = RL_X(frame, 2);
+        uint64_t req = 0; NSString *urlStr = nil;
+        if (kind == 0) { req = arg; if (req) { uint64_t u = rl_m(req, "URL", 0); NSString *s = u ? n2i_remote_nsstring(rl_m(u, "absoluteString", 0)) : nil; urlStr = s; } }
+        else if (arg) { urlStr = n2i_remote_nsstring(rl_m(arg, "absoluteString", 0)); }
+        NSMutableDictionary *rec = [NSMutableDictionary dictionary];
+        rec[@"id"] = @(g_net_recs.count + 1);
+        rec[@"time"] = @(CFAbsoluteTimeGetCurrent());
+        rec[@"url"] = urlStr ?: @"";
+        if (req) {
+            NSString *m = n2i_remote_nsstring(rl_m(req, "HTTPMethod", 0)); rec[@"method"] = m ?: @"";
+            if (g_net_headers) { uint64_t h = rl_m(req, "allHTTPHeaderFields", 0); id hd = h ? rl_import(h, 0, 0) : nil; if ([hd isKindOfClass:NSDictionary.class]) rec[@"headers"] = hd; }
+            if (g_net_bodies) { uint64_t b = rl_m(req, "HTTPBody", 0); if (b) { uint64_t n = rl_m(b, "length", 0); rec[@"bodyLength"] = @(n);
+                if (n > 0 && n <= (uint64_t)g_net_bodylimit) { id bd = rl_import(b, 0, 0); if ([bd isKindOfClass:NSData.class]) rec[@"bodyBase64"] = [(NSData *)bd base64EncodedStringWithOptions:0]; } } }
+        }
+        n2i_net_record(rec);
+    } @catch (id e) { }
+    g_net_inhook = 0;
+    rl_hook_orig(token, frame, ret);
+}
+
+static void n2i_net_install(void) {
+    if (g_net_hooked) return; g_net_hooked = 1;
+    Class cls = rl_getClass("NSURLSession"); if (!cls) return;
+    const char *sels[] = { "dataTaskWithRequest:completionHandler:", "dataTaskWithRequest:", "downloadTaskWithRequest:", "downloadTaskWithRequest:completionHandler:", "uploadTaskWithRequest:fromData:", NULL };
+    for (int i = 0; sels[i]; i++) rl_hook_generic(cls, NSSelectorFromString(@(sels[i])), (rl_generic_hook_t)n2i_net_cb, (void *)0);
+    const char *urlsels[] = { "dataTaskWithURL:completionHandler:", "dataTaskWithURL:", "downloadTaskWithURL:", NULL };
+    for (int i = 0; urlsels[i]; i++) rl_hook_generic(cls, NSSelectorFromString(@(urlsels[i])), (rl_generic_hook_t)n2i_net_cb, (void *)1);
+}
+
+// ---------------- data / files / defaults ----------------
+static id n2i_json_safe(id v) {
+    if (!v) return [NSNull null];
+    if ([v isKindOfClass:NSString.class] || [v isKindOfClass:NSNumber.class] || [v isKindOfClass:NSNull.class]) return v;
+    if ([v isKindOfClass:NSArray.class]) { NSMutableArray *a = [NSMutableArray array]; for (id x in (NSArray *)v) [a addObject:n2i_json_safe(x)]; return a; }
+    if ([v isKindOfClass:NSDictionary.class]) { NSMutableDictionary *d = [NSMutableDictionary dictionary]; for (id k in (NSDictionary *)v) d[[k description]] = n2i_json_safe(v[k]); return d; }
+    if ([v isKindOfClass:NSData.class]) return [NSString stringWithFormat:@"<data %lu bytes>", (unsigned long)[(NSData *)v length]];
+    return [v description] ?: @"";
+}
+
+static uint64_t n2i_send_owned(NSString *str, NSMutableArray *owned) { return str.length ? rl_export(str, owned) : 0; }
+
+static NSDictionary *n2i_user_defaults(NSString *query) {
+    uint64_t ud = rl_m(rl_class("NSUserDefaults"), "standardUserDefaults", 0);
+    uint64_t dict = ud ? rl_m(ud, "dictionaryRepresentation", 0) : 0;
+    id local = dict ? rl_import(dict, 0, 0) : nil;
+    if (![local isKindOfClass:NSDictionary.class]) return @{ @"error": @"could not read SpringBoard defaults" };
+    NSString *q = query.length ? [query lowercaseString] : nil;
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    for (id k in [(NSDictionary *)local allKeys]) {
+        NSString *ks = [k description];
+        if (q.length && [ks.lowercaseString rangeOfString:q].location == NSNotFound) continue;
+        out[ks] = n2i_json_safe(local[k]);
+        if (out.count >= 500) break;
+    }
+    return @{ @"count": @(out.count), @"defaults": out };
+}
+
+static NSDictionary *n2i_app_paths(void) {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    uint64_t b = rl_m(rl_class("NSBundle"), "mainBundle", 0);
+    if (b) {
+        const char *keys[] = { "bundlePath", "resourcePath", "executablePath", "bundleIdentifier", NULL };
+        for (int i = 0; keys[i]; i++) { NSString *s = n2i_remote_nsstring(rl_m(b, keys[i], 0)); if (s.length) d[@(keys[i])] = s; }
+    }
+    uint64_t home = rl_c("NSHomeDirectory", 0); if (home) { NSString *s = rl_string(home); if (s.length) d[@"home"] = s; }
+    uint64_t tmp = rl_c("NSTemporaryDirectory", 0); if (tmp) { NSString *s = rl_string(tmp); if (s.length) d[@"tmp"] = s; }
+    return d;
+}
+
+static NSDictionary *n2i_list_files(NSString *path, NSInteger limit) {
+    if (!path.length) return @{ @"error": @"missing path" };
+    if (limit <= 0 || limit > 5000) limit = 500;
+    NSMutableArray *owned = [NSMutableArray array];
+    uint64_t fm = rl_m(rl_class("NSFileManager"), "defaultManager", 0);
+    uint64_t arr = fm ? rl_m(fm, "contentsOfDirectoryAtPath:error:", 2, n2i_send_owned(path, owned), 0) : 0;
+    id local = arr ? rl_import(arr, 0, 0) : nil; rl_release_owned(owned);
+    if (![local isKindOfClass:NSArray.class]) return @{ @"error": @"cannot list directory" };
+    NSMutableArray *out = [NSMutableArray array];
+    for (id n in (NSArray *)local) { [out addObject:[n description]]; if ((NSInteger)out.count >= limit) break; }
+    return @{ @"path": path, @"count": @(out.count), @"files": out };
+}
+
+static NSDictionary *n2i_read_file(NSString *path, NSInteger maxBytes) {
+    if (!path.length) return @{ @"error": @"missing path" };
+    NSMutableArray *owned = [NSMutableArray array];
+    uint64_t fm = rl_m(rl_class("NSFileManager"), "defaultManager", 0);
+    uint64_t data = fm ? rl_m(fm, "contentsAtPath:", 1, n2i_send_owned(path, owned)) : 0;
+    id local = data ? rl_import(data, 0, 0) : nil; rl_release_owned(owned);
+    if (![local isKindOfClass:NSData.class]) local = [NSData dataWithContentsOfFile:path];
+    if (![local isKindOfClass:NSData.class]) return @{ @"error": @"cannot read file" };
+    NSData *d = local; NSInteger total = (NSInteger)d.length;
+    if (maxBytes > 0 && d.length > (NSUInteger)maxBytes) d = [d subdataWithRange:NSMakeRange(0, (NSUInteger)maxBytes)];
+    NSMutableDictionary *r = [NSMutableDictionary dictionary];
+    r[@"path"] = path; r[@"size"] = @(total); r[@"returned"] = @(d.length);
+    r[@"base64"] = [d base64EncodedStringWithOptions:0];
+    NSString *txt = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    if (txt && d.length && [txt canBeConvertedToEncoding:NSUTF8StringEncoding]) r[@"text"] = txt.length > 20000 ? [txt substringToIndex:20000] : txt;
+    return r;
+}
+
+static NSDictionary *n2i_read_plist(NSString *path) {
+    if (!path.length) return @{ @"error": @"missing path" };
+    NSMutableArray *owned = [NSMutableArray array];
+    uint64_t ps = n2i_send_owned(path, owned);
+    uint64_t obj = rl_m(rl_class("NSDictionary"), "dictionaryWithContentsOfFile:", 1, ps);
+    if (!obj) obj = rl_m(rl_class("NSArray"), "arrayWithContentsOfFile:", 1, ps);
+    id local = obj ? rl_import(obj, 0, 0) : nil; rl_release_owned(owned);
+    if (!local) { local = [NSDictionary dictionaryWithContentsOfFile:path] ?: [NSArray arrayWithContentsOfFile:path]; }
+    if (!local) return @{ @"error": @"cannot read plist" };
+    return @{ @"path": path, @"value": n2i_json_safe(local) };
+}
+
+// ---------------- sqlite (本地 sqlite3，数据可用 SpringBoard 读出后内存反序列化) ----------------
+static NSData *n2i_any_file_data(NSString *path) {
+    NSMutableArray *owned = [NSMutableArray array];
+    uint64_t fm = rl_m(rl_class("NSFileManager"), "defaultManager", 0);
+    uint64_t d = fm ? rl_m(fm, "contentsAtPath:", 1, n2i_send_owned(path, owned)) : 0;
+    id w = nil; if (d) w = rl_import(d, 0, 0); rl_release_owned(owned);
+    if ([w isKindOfClass:NSData.class]) return w;
+    return [NSData dataWithContentsOfFile:path];
+}
+
+static sqlite3 *n2i_sqlite_open_path(NSString *path, NSData **keep) {
+    if (!path.length) return NULL;
+    NSData *d = n2i_any_file_data(path); if (!d) return NULL;
+    sqlite3 *db = NULL;
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) { if (db) sqlite3_close(db); return NULL; }
+    sqlite3_deserialize(db, "main", (void *)d.bytes, (sqlite3_int64)d.length, (sqlite3_int64)d.length, SQLITE_DESERIALIZE_READONLY);
+    *keep = d; return db;
+}
+
+static NSDictionary *n2i_sqlite_schema(NSString *path) {
+    NSData *keep = nil; sqlite3 *db = n2i_sqlite_open_path(path, &keep);
+    if (!db) return @{ @"error": @"cannot open sqlite file" };
+    NSMutableArray *items = [NSMutableArray array];
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT type, name, sql FROM sqlite_master ORDER BY type, name LIMIT 500", -1, &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            NSMutableDictionary *o = [NSMutableDictionary dictionary];
+            const char *ty = (const char *)sqlite3_column_text(st, 0), *nm = (const char *)sqlite3_column_text(st, 1), *sq = (const char *)sqlite3_column_text(st, 2);
+            o[@"type"] = ty ? @(ty) : @""; o[@"name"] = nm ? @(nm) : @""; o[@"sql"] = sq ? @(sq) : @"";
+            [items addObject:o];
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+    return @{ @"path": path, @"count": @(items.count), @"schema": items };
+}
+
+static NSDictionary *n2i_sqlite_query(NSString *path, NSString *sql, NSInteger limit) {
+    if (!sql.length) return @{ @"error": @"missing sql" };
+    NSString *up = [[sql stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] uppercaseString];
+    if (!([up hasPrefix:@"SELECT"] || [up hasPrefix:@"WITH"] || [up hasPrefix:@"PRAGMA"] || [up hasPrefix:@"EXPLAIN"])) return @{ @"error": @"only read-only statements (SELECT/WITH/PRAGMA/EXPLAIN) are allowed" };
+    if (limit <= 0 || limit > 2000) limit = 200;
+    NSData *keep = nil; sqlite3 *db = n2i_sqlite_open_path(path, &keep);
+    if (!db) return @{ @"error": @"cannot open sqlite file" };
+    NSMutableArray *rows = [NSMutableArray array]; NSMutableArray *cols = [NSMutableArray array];
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &st, NULL) == SQLITE_OK) {
+        int nc = sqlite3_column_count(st);
+        for (int i = 0; i < nc; i++) { const char *n = sqlite3_column_name(st, i); [cols addObject:n ? @(n) : @""]; }
+        while (sqlite3_step(st) == SQLITE_ROW && (NSInteger)rows.count < limit) {
+            NSMutableDictionary *row = [NSMutableDictionary dictionary];
+            for (int i = 0; i < nc; i++) {
+                const unsigned char *t = sqlite3_column_text(st, i);
+                row[cols[i]] = t ? @((const char *)t) : [NSNull null];
+            }
+            [rows addObject:row];
+        }
+        sqlite3_finalize(st);
+    } else { NSString *e = @(sqlite3_errmsg(db)); sqlite3_close(db); return @{ @"error": e ?: @"sql error" }; }
+    sqlite3_close(db);
+    return @{ @"columns": cols, @"rowCount": @(rows.count), @"rows": rows };
+}
+
+// ---------------- table views ----------------
+static NSDictionary *n2i_visible_table_rows(NSInteger limit) {
+    if (limit <= 0 || limit > 200) limit = 50;
+    NSMutableArray *out = [NSMutableArray array];
+    NSArray *keys = [g_n2i_reg_order copy] ?: @[];
+    for (NSString *k in keys) {
+        uint64_t p = g_n2i_reg[k].unsignedLongLongValue; if (!p) continue;
+        NSString *cn = n2i_clsname(p);
+        if ([cn rangeOfString:@"UITableView"].location == NSNotFound) continue;
+        NSMutableDictionary *d = [NSMutableDictionary dictionary];
+        d[@"objectId"] = k; d[@"className"] = cn; d[@"description"] = n2i_desc(p);
+        uint64_t secs = rl_m(p, "numberOfSections", 0);
+        d[@"sections"] = @(secs);
+        uint64_t vis = rl_m(p, "indexPathsForVisibleRows", 0);
+        NSMutableArray *visRows = [NSMutableArray array];
+        if (vis) { uint64_t n = rl_m(vis, "count", 0);
+            for (uint64_t i = 0; i < n && i < 64; i++) { uint64_t ip = rl_m(vis, "objectAtIndex:", 1, i); NSString *s = n2i_desc(ip); if (s.length) [visRows addObject:s]; } }
+        d[@"visibleRows"] = visRows;
+        uint64_t dl = rl_m(p, "delegate", 0), ds = rl_m(p, "dataSource", 0);
+        if (dl) { d[@"delegate"] = n2i_clsname(dl) ?: @""; }
+        if (ds) { d[@"dataSource"] = n2i_clsname(ds) ?: @""; }
+        [out addObject:d];
+        if ((NSInteger)out.count >= limit) break;
+    }
+    if (!out.count) return @{ @"count": @0, @"tableViews": @[], @"note": @"no UITableView found in the object registry yet — call get_ui_hierarchy first" };
+    return @{ @"count": @(out.count), @"tableViews": out };
+}
+
+static NSDictionary *n2i_select_table_row(NSString *oid, NSInteger section, NSInteger row) {
+    uint64_t tv = oid.length ? n2i_obj_for_id(oid) : 0;
+    if (!tv) return @{ @"error": @"tableViewObjectId not found" };
+    uint64_t ip = rl_m(rl_class("NSIndexPath"), "indexPathForRow:inSection:", 2, (uint64_t)row, (uint64_t)section);
+    if (!ip) return @{ @"error": @"could not make NSIndexPath" };
+    rl_m(tv, "selectRowAtIndexPath:animated:scrollPosition:", 3, ip, 1ull, 0ull);
+    uint64_t dl = rl_m(tv, "delegate", 0);
+    if (dl) rl_m(dl, "tableView:didSelectRowAtIndexPath:", 2, tv, ip);
+    return @{ @"ok": @YES, @"tableViewObjectId": oid, @"section": @(section), @"row": @(row) };
+}
+
 // ---------------- HTTP ----------------
 static NSData *n2i_json(id obj) {
     return [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil] ?: [NSData data];
@@ -563,6 +913,31 @@ static NSArray<NSDictionary *> *n2i_mcp_tools(void) {
            @"inputSchema": @{ @"type": @"object", @"properties": @{ @"className": @{ @"type": @"string" }, @"limit": @{ @"type": @"integer", @"minimum": @1, @"maximum": @500 } } } },
         @{ @"name": @"invoke_method", @"title": @"Invoke Objective-C method", @"description": @"DANGEROUS: Invoke a class or registered object method (up to 6 integer/pointer/string arguments).",
            @"inputSchema": @{ @"type": @"object", @"properties": @{ @"className": @{ @"type": @"string" }, @"objectId": @{ @"type": @"string" }, @"selector": @{ @"type": @"string" }, @"arguments": @{ @"type": @"array", @"items": @{} } }, @"required": @[ @"selector" ] } },
+        @{ @"name": @"start_method_hook", @"title": @"Start method hook", @"description": @"DANGEROUS: Hook a class or instance method at runtime. mode: noop | return_constant | call_original.",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"className": @{ @"type": @"string" }, @"selector": @{ @"type": @"string" }, @"mode": @{ @"type": @"string", @"enum": @[ @"noop", @"return_constant", @"call_original" ] }, @"returnValue": @{} }, @"required": @[ @"className", @"selector", @"mode" ] } },
+        @{ @"name": @"list_method_hooks", @"title": @"List method hooks", @"description": @"List running runtime hooks with call counts and modes.", @"inputSchema": @{ @"type": @"object", @"properties": @{} } },
+        @{ @"name": @"stop_method_hook", @"title": @"Stop method hook", @"description": @"DANGEROUS: Stop one runtime hook (turns it into pass-through).",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"hookId": @{ @"type": @"string" } }, @"required": @[ @"hookId" ] } },
+        @{ @"name": @"stop_all_method_hooks", @"title": @"Stop all method hooks", @"description": @"DANGEROUS: Stop every runtime hook.", @"inputSchema": @{ @"type": @"object", @"properties": @{} } },
+        @{ @"name": @"start_method_trace", @"title": @"Start method trace", @"description": @"DANGEROUS: Trace a method (records calls and up to 64 argument snapshots), original still runs.",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"className": @{ @"type": @"string" }, @"selector": @{ @"type": @"string" } }, @"required": @[ @"className", @"selector" ] } },
+        @{ @"name": @"get_method_trace", @"title": @"Get method trace", @"description": @"Read call count and retained trace events.", @"inputSchema": @{ @"type": @"object", @"properties": @{ @"traceId": @{ @"type": @"string" } }, @"required": @[ @"traceId" ] } },
+        @{ @"name": @"stop_method_trace", @"title": @"Stop method trace", @"description": @"DANGEROUS: Stop tracing a method.", @"inputSchema": @{ @"type": @"object", @"properties": @{ @"traceId": @{ @"type": @"string" } }, @"required": @[ @"traceId" ] } },
+        @{ @"name": @"start_network_recording", @"title": @"Start network recording", @"description": @"Install NSURLSession observation hooks and start recording request summaries.",
+           @"inputSchema": @{ @"type": @"object", @"properties": @{ @"maxRecords": @{ @"type": @"integer" }, @"captureBodies": @{ @"type": @"boolean" }, @"bodyLimit": @{ @"type": @"integer" }, @"captureHeaders": @{ @"type": @"boolean" } } } },
+        @{ @"name": @"stop_network_recording", @"title": @"Stop network recording", @"description": @"Stop recording network events.", @"inputSchema": @{ @"type": @"object", @"properties": @{} } },
+        @{ @"name": @"list_network_requests", @"title": @"List network requests", @"description": @"List captured request summaries.", @"inputSchema": @{ @"type": @"object", @"properties": @{} } },
+        @{ @"name": @"get_network_request", @"title": @"Get network request", @"description": @"Get one captured request by id.", @"inputSchema": @{ @"type": @"object", @"properties": @{ @"id": @{ @"type": @"integer" } }, @"required": @[ @"id" ] } },
+        @{ @"name": @"clear_network_requests", @"title": @"Clear network requests", @"description": @"Clear captured requests.", @"inputSchema": @{ @"type": @"object", @"properties": @{} } },
+        @{ @"name": @"get_user_defaults", @"title": @"Get user defaults", @"description": @"Read SpringBoard's standard NSUserDefaults dictionary (optionally filtered).", @"inputSchema": @{ @"type": @"object", @"properties": @{ @"query": @{ @"type": @"string" } } } },
+        @{ @"name": @"get_app_paths", @"title": @"Get app paths", @"description": @"Main bundle / home / tmp paths of SpringBoard.", @"inputSchema": @{ @"type": @"object", @"properties": @{} } },
+        @{ @"name": @"list_app_files", @"title": @"List app files", @"description": @"List a directory (via SpringBoard's NSFileManager).", @"inputSchema": @{ @"type": @"object", @"properties": @{ @"path": @{ @"type": @"string" }, @"limit": @{ @"type": @"integer" } }, @"required": @[ @"path" ] } },
+        @{ @"name": @"read_app_file", @"title": @"Read app file", @"description": @"Read a file as base64 (and text when UTF-8).", @"inputSchema": @{ @"type": @"object", @"properties": @{ @"path": @{ @"type": @"string" }, @"maxBytes": @{ @"type": @"integer" } }, @"required": @[ @"path" ] } },
+        @{ @"name": @"read_plist", @"title": @"Read plist", @"description": @"Read a plist file as JSON.", @"inputSchema": @{ @"type": @"object", @"properties": @{ @"path": @{ @"type": @"string" } }, @"required": @[ @"path" ] } },
+        @{ @"name": @"inspect_sqlite_schema", @"title": @"Inspect sqlite schema", @"description": @"List tables/indexes/views of an sqlite file.", @"inputSchema": @{ @"type": @"object", @"properties": @{ @"path": @{ @"type": @"string" } }, @"required": @[ @"path" ] } },
+        @{ @"name": @"query_sqlite_readonly", @"title": @"Query sqlite (read-only)", @"description": @"Run a read-only SQL statement (SELECT/WITH/PRAGMA/EXPLAIN) against an sqlite file.", @"inputSchema": @{ @"type": @"object", @"properties": @{ @"path": @{ @"type": @"string" }, @"sql": @{ @"type": @"string" }, @"limit": @{ @"type": @"integer" } }, @"required": @[ @"path", @"sql" ] } },
+        @{ @"name": @"get_visible_table_rows", @"title": @"Get visible table rows", @"description": @"Discover live UITableView instances (from the object registry) and their visible rows.", @"inputSchema": @{ @"type": @"object", @"properties": @{ @"limit": @{ @"type": @"integer" } } } },
+        @{ @"name": @"select_table_row", @"title": @"Select table row", @"description": @"DANGEROUS: Select a row of a live table view and call the delegate's didSelect.", @"inputSchema": @{ @"type": @"object", @"properties": @{ @"tableViewObjectId": @{ @"type": @"string" }, @"section": @{ @"type": @"integer" }, @"row": @{ @"type": @"integer" } }, @"required": @[ @"tableViewObjectId", @"section", @"row" ] } },
     ];
 }
 
@@ -698,6 +1073,70 @@ static NSDictionary *n2i_mcp_call(NSString *name, NSDictionary *args) {
     }
     if ([name isEqualToString:@"invoke_method"]) {
         return n2i_invoke_method(args);
+    }
+    if ([name isEqualToString:@"start_method_hook"]) return n2i_start_hook_trace(args, 0);
+    if ([name isEqualToString:@"start_method_trace"]) return n2i_start_hook_trace(args, 1);
+    if ([name isEqualToString:@"list_method_hooks"]) return n2i_hook_list(args);
+    if ([name isEqualToString:@"stop_method_hook"] || [name isEqualToString:@"stop_method_trace"]) {
+        NSString *hid = [args[@"hookId"] isKindOfClass:NSString.class] ? args[@"hookId"] : ([args[@"traceId"] isKindOfClass:NSString.class] ? args[@"traceId"] : @"");
+        return n2i_stop_hook(hid);
+    }
+    if ([name isEqualToString:@"stop_all_method_hooks"]) {
+        int n = 0; for (int i = 0; i < 32; i++) if (g_hk[i].used) { g_hk[i].isTrace = 0; g_hk[i].mode = 2; n++; }
+        return @{ @"ok": @YES, @"stopped": @(n) };
+    }
+    if ([name isEqualToString:@"get_method_trace"]) {
+        NSString *tid = [args[@"traceId"] isKindOfClass:NSString.class] ? args[@"traceId"] : @"";
+        return n2i_trace_get(tid);
+    }
+    if ([name isEqualToString:@"start_network_recording"]) {
+        if ([args[@"maxRecords"] respondsToSelector:@selector(integerValue)] && [args[@"maxRecords"] integerValue] > 0) g_net_max = (int)[args[@"maxRecords"] integerValue];
+        if (g_net_max > 1000) g_net_max = 1000;
+        g_net_bodies = args[@"captureBodies"] ? [args[@"captureBodies"] boolValue] : NO;
+        g_net_headers = args[@"captureHeaders"] ? [args[@"captureHeaders"] boolValue] : YES;
+        if ([args[@"bodyLimit"] respondsToSelector:@selector(integerValue)] && [args[@"bodyLimit"] integerValue] > 0) g_net_bodylimit = (int)[args[@"bodyLimit"] integerValue];
+        if (g_net_bodylimit > 65536) g_net_bodylimit = 65536;
+        n2i_net_install(); g_net_on = 1;
+        return @{ @"ok": @YES, @"recording": @YES, @"maxRecords": @(g_net_max), @"captureBodies": @(g_net_bodies), @"captureHeaders": @(g_net_headers) };
+    }
+    if ([name isEqualToString:@"stop_network_recording"]) { g_net_on = 0; return @{ @"ok": @YES, @"recording": @NO }; }
+    if ([name isEqualToString:@"list_network_requests"]) {
+        NSArray *copy = nil; @synchronized ([NSObject class]) { copy = [g_net_recs copy] ?: @[]; }
+        return @{ @"count": @(copy.count), @"requests": copy };
+    }
+    if ([name isEqualToString:@"get_network_request"]) {
+        NSInteger rid = [args[@"id"] respondsToSelector:@selector(integerValue)] ? [args[@"id"] integerValue] : 0;
+        NSDictionary *found = nil; @synchronized ([NSObject class]) { for (NSDictionary *r in g_net_recs) if ([r[@"id"] integerValue] == rid) { found = r; break; } }
+        return found ?: @{ @"error": @"request not found" };
+    }
+    if ([name isEqualToString:@"clear_network_requests"]) { @synchronized ([NSObject class]) { [g_net_recs removeAllObjects]; } return @{ @"ok": @YES }; }
+    if ([name isEqualToString:@"get_user_defaults"]) {
+        return n2i_user_defaults([args[@"query"] isKindOfClass:NSString.class] ? args[@"query"] : nil);
+    }
+    if ([name isEqualToString:@"get_app_paths"]) return n2i_app_paths();
+    if ([name isEqualToString:@"list_app_files"]) {
+        NSInteger limit = [args[@"limit"] respondsToSelector:@selector(integerValue)] ? [args[@"limit"] integerValue] : 500;
+        return n2i_list_files([args[@"path"] isKindOfClass:NSString.class] ? args[@"path"] : @"", limit);
+    }
+    if ([name isEqualToString:@"read_app_file"]) {
+        NSInteger mb = [args[@"maxBytes"] respondsToSelector:@selector(integerValue)] ? [args[@"maxBytes"] integerValue] : 262144;
+        return n2i_read_file([args[@"path"] isKindOfClass:NSString.class] ? args[@"path"] : @"", mb);
+    }
+    if ([name isEqualToString:@"read_plist"]) return n2i_read_plist([args[@"path"] isKindOfClass:NSString.class] ? args[@"path"] : @"");
+    if ([name isEqualToString:@"inspect_sqlite_schema"]) return n2i_sqlite_schema([args[@"path"] isKindOfClass:NSString.class] ? args[@"path"] : @"");
+    if ([name isEqualToString:@"query_sqlite_readonly"]) {
+        NSInteger limit = [args[@"limit"] respondsToSelector:@selector(integerValue)] ? [args[@"limit"] integerValue] : 200;
+        return n2i_sqlite_query([args[@"path"] isKindOfClass:NSString.class] ? args[@"path"] : @"", [args[@"sql"] isKindOfClass:NSString.class] ? args[@"sql"] : @"", limit);
+    }
+    if ([name isEqualToString:@"get_visible_table_rows"]) {
+        NSInteger limit = [args[@"limit"] respondsToSelector:@selector(integerValue)] ? [args[@"limit"] integerValue] : 50;
+        return n2i_visible_table_rows(limit);
+    }
+    if ([name isEqualToString:@"select_table_row"]) {
+        NSString *oid = [args[@"tableViewObjectId"] isKindOfClass:NSString.class] ? args[@"tableViewObjectId"] : @"";
+        NSInteger sec = [args[@"section"] respondsToSelector:@selector(integerValue)] ? [args[@"section"] integerValue] : 0;
+        NSInteger row = [args[@"row"] respondsToSelector:@selector(integerValue)] ? [args[@"row"] integerValue] : 0;
+        return n2i_select_table_row(oid, sec, row);
     }
     return @{ @"error": [NSString stringWithFormat:@"unknown tool: %@", name] };
 }
