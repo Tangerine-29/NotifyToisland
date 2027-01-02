@@ -198,10 +198,17 @@ static void n2i_srv_handle(int fd) {
         if (strstr(buf, "\r\n\r\n")) break;
     }
     char method[16] = {0}, path[1024] = {0};
-    sscanf(buf, "%15s %1023s", method, path);
+    { // 手动解析 "GET /path HTTP/1.1"（不引 sscanf）
+        char *p1 = buf; char *sp1 = strchr(p1, ' ');
+        if (sp1) { size_t m = (size_t)(sp1 - p1); if (m > 15) m = 15; memcpy(method, p1, m);
+            char *p2 = sp1 + 1; char *sp2 = strchr(p2, ' ');
+            size_t n = sp2 ? (size_t)(sp2 - p2) : strlen(p2);
+            if (n > 1023) n = 1023; memcpy(path, p2, n);
+        }
+    }
     char *qs = strchr(path, '?');
     char query[1024] = {0};
-    if (qs) { strncpy(query, qs + 1, sizeof(query) - 1); *qs = 0; }
+    if (qs) { size_t ql = strlen(qs + 1); if (ql > sizeof(query) - 1) ql = sizeof(query) - 1; memcpy(query, qs + 1, ql); query[ql] = 0; *qs = 0; }
 
     NSData *body = nil; const char *ctype = "application/json";
     if (strcmp(path, "/") == 0) {
@@ -220,7 +227,7 @@ static void n2i_srv_handle(int fd) {
             // URL decode（简单处理 %XX）
             char dec[512]; size_t k = 0;
             for (char *s = p; *s && k < sizeof dec - 1; s++) {
-                if (*s == '%' && s[1] && s[2]) { char h[3] = { s[1], s[2], 0 }; dec[k++] = (char)strtol(h, NULL, 16); s += 2; }
+                if (*s == '%' && s[1] && s[2]) { int hv = 0; for (int j = 1; j <= 2; j++) { char c = s[j]; int d = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : 0; hv = hv * 16 + d; } dec[k++] = (char)hv; s += 2; }
                 else dec[k++] = *s;
             }
             dec[k] = 0; name = [NSString stringWithUTF8String:dec];
@@ -260,7 +267,7 @@ int N2IRuntimeServerStart(unsigned short port) {
     struct sockaddr_in a = {0}; a.sin_len = sizeof a; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY); a.sin_port = htons(port);
     if (bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, 8)) { close(fd); return -2; }
     g_n2i_srv_fd = fd; g_n2i_srv_port = port;
-    g_n2i_srv_q = dispatch_queue_create("n2i.rtserver", DISPATCH_QUEUE_CONCURRENT);
+    g_n2i_srv_q = dispatch_queue_create("n2i.rtserver", NULL);
     g_n2i_srv_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, g_n2i_srv_q);
     dispatch_source_set_event_handler(g_n2i_srv_src, ^{
         int c = accept(fd, NULL, NULL);
@@ -276,8 +283,9 @@ NSString *N2IRuntimeServerLocalIP(void) {
     for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
         if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
         if (strcmp(p->ifa_name, "en0") != 0 && strcmp(p->ifa_name, "pdp_ip0") != 0) continue;
-        char s[INET_ADDRSTRLEN]; struct sockaddr_in *in = (struct sockaddr_in *)p->ifa_addr;
-        if (inet_ntop(AF_INET, &in->sin_addr, s, sizeof s)) { ip = [NSString stringWithUTF8String:s]; if (strcmp(p->ifa_name, "en0")==0) break; }
+        struct sockaddr_in *in = (struct sockaddr_in *)p->ifa_addr; unsigned char *b = (unsigned char *)&in->sin_addr.s_addr;
+        char s[32]; snprintf(s, sizeof s, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+        ip = [NSString stringWithUTF8String:s]; if (strcmp(p->ifa_name, "en0")==0) break;
     }
     freeifaddrs(ifa);
     return ip;
